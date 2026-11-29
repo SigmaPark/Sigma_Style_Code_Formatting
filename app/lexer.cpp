@@ -5,9 +5,11 @@
 
 #include "lexer.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <string>
+#include <utility>
 
 namespace sak{
 	enum class Mode{ normal, line_comment, block_comment, string_lit, char_lit, raw_string };
@@ -20,6 +22,7 @@ namespace sak{
 	static auto is_raw_prefix(std::string const &line, int const quote)->bool;
 	static auto raw_closes_at(std::string const &line, int const i, std::string const &delim)->bool;
 	static auto is_preproc_line(std::string const &line)->bool;
+	static auto Kind_of(Mode const m)->Seg_kind;
 
 	static auto Scan_one_line(
 		std::string const &line, int const row, Scan_state const &in
@@ -44,33 +47,26 @@ struct sak::Line_result{
 
 // '가 문자 리터럴 시작이 아니라 숫자 구분자(1'000, 0xa'b)인지 어림한다.
 auto sak::is_digit_sep(std::string const &line, int const i)->bool{
-	if( i <= 0 || i + 1 >= static_cast<int>(line.size()) ){
-		return false;
-	}
-
-	auto const  
-		prev = static_cast<unsigned char>(line[i - 1]),
-		next = static_cast<unsigned char>(line[i + 1])
+	return
+		i > 0 && i + 1 < static_cast<int>(line.size())
+		&& std::isxdigit( static_cast<unsigned char>(line[i - 1]) )
+		&& std::isxdigit( static_cast<unsigned char>(line[i + 1]) )
 	;
-
-	return std::isxdigit(prev) && std::isxdigit(next);
 }
 
 // '"'(위치 quote) 앞의 식별자 런 시작 위치.
 auto sak::Word_start(std::string const &line, int const quote)->int{
-	int j = quote - 1;
-
-	while(j >= 0){
-		unsigned char const ch = static_cast<unsigned char>(line[j]);
-
-		if( !std::isalnum(ch) && ch != '_' ){
-			break;
-		}
-
-		--j;
-	}
-
-	return j + 1;
+	return
+		static_cast<int>(
+			std::find_if_not(
+				line.crend() - quote, line.crend(),
+				[](char const c)->bool{
+					return std::isalnum( static_cast<unsigned char>(c) ) || c == '_';
+				}
+			).base()
+			- line.cbegin()
+		)
+	;
 }
 
 // '"'(위치 quote) 가 raw 문자열 접두사(R/LR/uR/UR/u8R) 뒤인지 판정한다.
@@ -83,32 +79,39 @@ auto sak::is_raw_prefix(std::string const &line, int const quote)->bool{
 
 // 위치 i 의 ')' 에서 raw 문자열이 )delim" 로 닫히는지.
 auto sak::raw_closes_at(std::string const &line, int const i, std::string const &delim)->bool{
-	if(line[i] != ')'){
-		return false;
-	}
+	int const dlen = static_cast<int>(delim.size()), quote = i + 1 + dlen;
 
-	int const dlen = static_cast<int>(delim.size()), n = static_cast<int>(line.size());
-
-	if(i + 1 + dlen >= n){
-		return false;
-	}
-
-	bool const delim_ok = line.compare(i + 1, dlen, delim) == 0;
-
-	return delim_ok && line[i + 1 + dlen] == '"';
+	return
+		line[i] == ')' && quote < static_cast<int>(line.size())
+		&& line.compare(i + 1, dlen, delim) == 0 && line[quote] == '"'
+	;
 }
 
 // 행의 첫 비공백 문자가 '#' 인지(전처리 지시행).
 auto sak::is_preproc_line(std::string const &line)->bool{
-	for(char const c : line){
-		if(c == ' ' || c == '\t'){
-			continue;
-		}
+	std::size_t const p = line.find_first_not_of(" \t");
 
-		return c == '#';
+	return p != std::string::npos && line[p] == '#';
+}
+
+auto sak::Kind_of(Mode const m)->Seg_kind{
+	switch(m){
+	case Mode::line_comment:
+	case Mode::block_comment:
+		return Seg_kind::comment;
+
+	case Mode::string_lit:
+		return Seg_kind::string_lit;
+
+	case Mode::char_lit:
+		return Seg_kind::char_lit;
+
+	case Mode::raw_string:
+		return Seg_kind::raw_string;
+
+	default:
+		return Seg_kind::code;
 	}
-
-	return false;
 }
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
@@ -117,197 +120,127 @@ auto sak::Scan_one_line(
 	std::string const &line, int const row, Scan_state const &in
 )->Line_result{
 	int const n = static_cast<int>(line.size());
-	std::vector<Segment> segs;
 
 	// 직전 preproc 행이 '\'로 이어졌으면 이 행 전체가 preproc.
-	if(in.preproc_cont){
-		if(n > 0){
-			segs.push_back(Segment{ Seg_kind::preproc, row, 0, n });
-		}
-
-		bool const cont = n > 0 && line[n - 1] == '\\';
-
-		return{  std::move(segs), Scan_state{ Mode::normal, "", cont }  };
+	// normal 에서 시작하는 행이 '#' 지시행이면 통째로 preproc.
+	if(  in.preproc_cont || ( in.mode == Mode::normal && is_preproc_line(line) )  ){
+		return
+			{
+				std::vector<Segment>(n > 0 ? 1 : 0, Segment{ Seg_kind::preproc, row, 0, n }),
+				Scan_state{ Mode::normal, "", n > 0 && line[n - 1] == '\\' }
+			}
+		;
 	}
 
+	std::vector<Segment> segs;
 	Mode mode = in.mode;
 	std::string raw_delim = in.raw_delim;
-
-	// normal 에서 시작하는 행이 '#' 지시행이면 통째로 preproc.
-	if( mode == Mode::normal && is_preproc_line(line) ){
-		if(n > 0){
-			segs.push_back(Segment{ Seg_kind::preproc, row, 0, n });
-		}
-
-		bool const cont = n > 0 && line[n - 1] == '\\';
-
-		return{  std::move(segs), Scan_state{ Mode::normal, "", cont }  };
-	}
-
 	int seg_start = 0;
-	Seg_kind kind = Seg_kind::code;
 
-	if(mode == Mode::block_comment){
-		kind = Seg_kind::comment;
-	}
-	else if(mode == Mode::raw_string){
-		kind = Seg_kind::raw_string;
-	}
-
-	auto  
-		flush
-		= [&seg_start, &segs, &kind, &row](int const end){
-			if(end > seg_start){
-				segs.push_back(Segment{ kind, row, seg_start, end - seg_start });
+	auto const  
+		turn_f
+		= [&segs, &mode, &seg_start, row](int const at, Mode const next){
+			if(at > seg_start){
+				segs.push_back( Segment{ Kind_of(mode), row, seg_start, at - seg_start } );
 			}
+
+			seg_start = at;
+			mode = next;
 		}
 	;
 
-	int i = 0;
-
-	while(i < n){
+	for(int i = 0; i < n;){
 		char const c = line[i];
+		bool const has_next = i + 1 < n;
 
 		if(mode == Mode::normal){
-			if(c == '/' && i + 1 < n && line[i + 1] == '/'){
-				flush(i);
-				kind = Seg_kind::comment;
-				seg_start = i;
-				mode = Mode::line_comment;
-				i += 2;
+			if(c == '/' && has_next && line[i + 1] == '/'){
+				turn_f(i, Mode::line_comment);
+				i = n;
 			}
-			else if(c == '/' && i + 1 < n && line[i + 1] == '*'){
-				flush(i);
-				kind = Seg_kind::comment;
-				seg_start = i;
-				mode = Mode::block_comment;
+			else if(c == '/' && has_next && line[i + 1] == '*'){
+				turn_f(i, Mode::block_comment);
 				i += 2;
 			}
 			else if( c == '"' && is_raw_prefix(line, i) ){
-				int const pfx = Word_start(line, i);
-
-				flush(pfx);
-				kind = Seg_kind::raw_string;
-				seg_start = pfx;
-				mode = Mode::raw_string;
+				turn_f( Word_start(line, i), Mode::raw_string );
 
 				// 구분자: '"' 다음부터 '(' 전까지.
-				raw_delim.clear();
-				i += 1;
+				int const  
+					paren
+					= static_cast<int>(
+						std::find(line.cbegin() + i + 1, line.cend(), '(') - line.cbegin()
+					)
+				;
 
-				while(i < n && line[i] != '('){
-					raw_delim += line[i];
-					++i;
-				}
-
-				if(i < n){
-					i += 1;
-				}
+				raw_delim = line.substr(i + 1, paren - i - 1);
+				i = paren < n ? paren + 1 : n;
 			}
 			else if(c == '"'){
-				flush(i);
-				kind = Seg_kind::string_lit;
-				seg_start = i;
-				mode = Mode::string_lit;
-				i += 1;
+				turn_f(i++, Mode::string_lit);
 			}
 			else if( c == '\'' && !is_digit_sep(line, i) ){
-				flush(i);
-				kind = Seg_kind::char_lit;
-				seg_start = i;
-				mode = Mode::char_lit;
-				i += 1;
+				turn_f(i++, Mode::char_lit);
 			}
 			else{
-				i += 1;
+				++i;
 			}
-		}
-		else if(mode == Mode::line_comment){
-			i = n;
 		}
 		else if(mode == Mode::block_comment){
-			if(c == '*' && i + 1 < n && line[i + 1] == '/'){
-				i += 2;
-				flush(i);
-				kind = Seg_kind::code;
-				seg_start = i;
-				mode = Mode::normal;
+			if(c == '*' && has_next && line[i + 1] == '/'){
+				turn_f(i += 2, Mode::normal);
 			}
 			else{
-				i += 1;
+				++i;
 			}
 		}
 		else if(mode == Mode::raw_string){
 			if( raw_closes_at(line, i, raw_delim) ){
-				i += static_cast<int>(raw_delim.size()) + 2;
-				flush(i);
-				kind = Seg_kind::code;
-				seg_start = i;
-				mode = Mode::normal;
+				turn_f( i += static_cast<int>(raw_delim.size()) + 2, Mode::normal );
 			}
 			else{
-				i += 1;
+				++i;
 			}
 		}
-		else if(mode == Mode::string_lit){
-			if(c == '\\' && i + 1 < n){
-				i += 2;
-			}
-			else if(c == '"'){
-				i += 1;
-				flush(i);
-				kind = Seg_kind::code;
-				seg_start = i;
-				mode = Mode::normal;
-			}
-			else{
-				i += 1;
-			}
+		else if(c == '\\' && has_next){
+			i += 2;
+		}
+		else if( c == (mode == Mode::string_lit ? '"' : '\'') ){
+			turn_f(++i, Mode::normal);
 		}
 		else{
-			if(c == '\\' && i + 1 < n){
-				i += 2;
-			}
-			else if(c == '\''){
-				i += 1;
-				flush(i);
-				kind = Seg_kind::code;
-				seg_start = i;
-				mode = Mode::normal;
-			}
-			else{
-				i += 1;
-			}
+			++i;
 		}
 	}
 
-	flush(n);
+	turn_f(n, mode);
 
-	bool const carry_on = mode == Mode::block_comment || mode == Mode::raw_string;
-	Mode const out_mode = carry_on ? mode : Mode::normal;
+	bool const raw = mode == Mode::raw_string;
 
-	std::string out_delim;
-
-	if(mode == Mode::raw_string){
-		out_delim = std::move(raw_delim);
-	}
-
-	return{  std::move(segs), Scan_state{ out_mode, std::move(out_delim), false }  };
+	return
+		{
+			std::move(segs),
+			Scan_state{
+				raw || mode == Mode::block_comment ? mode : Mode::normal,
+				raw ? std::move(raw_delim) : std::string{},
+				false
+			}
+		}
+	;
 }
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
 auto sak::scan_lines(Lines const &lines)->Seg_lines{
-	Scan_state carry{ Mode::normal, "", false };
-	int row = 0;
 	Seg_lines result;
 	result.reserve(lines.size());
 
-	for(std::string const &line : lines){
-		Line_result r = Scan_one_line(line, row, carry);
+	Scan_state carry{ Mode::normal, "", false };
 
-		carry = r.out_state;
+	for(std::string const &line : lines){
+		Line_result r = Scan_one_line( line, static_cast<int>(result.size()), carry );
+
 		result.emplace_back( std::move(r.segs) );
-		++row;
+		carry = std::move(r.out_state);
 	}
 
 	return result;
@@ -315,24 +248,23 @@ auto sak::scan_lines(Lines const &lines)->Seg_lines{
 
 // 무효 세그먼트를 같은 길이의 '@' 로 덮고, code 는 원문 그대로 둔다(기하 1:1).
 auto sak::render_mask(Lines const &lines, Seg_lines const &segs)->Lines{
-	int row = 0;
 	Lines out;
 	out.reserve(lines.size());
 
 	for(std::string const &line : lines){
 		std::string masked;
+		masked.reserve(line.size());
 
-		for(Segment const &s : segs[row]){
+		for(Segment const &s : segs[out.size()]){
 			if(s.kind == Seg_kind::code){
-				masked += line.substr(s.col, s.len);
+				masked.append(line, s.col, s.len);
 			}
 			else{
-				masked += std::string( static_cast<std::size_t>(s.len), '@' );
+				masked.append(s.len, '@');
 			}
 		}
 
 		out.emplace_back( std::move(masked) );
-		++row;
 	}
 
 	return out;
@@ -365,29 +297,25 @@ auto sak::Kind_name(Seg_kind const k)->std::string{
 
 // 무효 세그먼트를 $KIND[고유번호][길이]$ 로, code 는 원문 그대로 직렬화한다.
 auto sak::render_dump(Lines const &lines, Seg_lines const &segs)->Lines{
-	int idx = 0;
-	int row = 0;
 	Lines out;
 	out.reserve(lines.size());
+
+	int idx = 0;
 
 	for(std::string const &line : lines){
 		std::string text;
 
-		for(Segment const &s : segs[row]){
+		for(Segment const &s : segs[out.size()]){
 			if(s.kind == Seg_kind::code){
-				text += line.substr(s.col, s.len);
+				text.append(line, s.col, s.len);
 			}
 			else{
-				text += "$";
-				text += Kind_name(s.kind);
-				text += "[" + std::to_string(idx) + "]";
+				text += "$" + Kind_name(s.kind) + "[" + std::to_string(idx++) + "]";
 				text += "[" + std::to_string(s.len) + "]$";
-				++idx;
 			}
 		}
 
 		out.emplace_back( std::move(text) );
-		++row;
 	}
 
 	return out;
