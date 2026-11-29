@@ -5,98 +5,76 @@
 
 #include "check_internal.hpp"
 
+#include <algorithm>
+#include <iterator>
 #include <string>
 #include <vector>
 
 namespace sak{
+	static auto First_code_col(std::string const &mask_row, int const from, int const to)->int;
 	static auto Is_empty_pair(std::string const &line, int const from, int const to)->bool;
 	static auto Is_virtual_gap_row(Lines const &lines, Lines const &mask, int const r)->bool;
 }
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
+auto sak::First_code_col(std::string const &mask_row, int const from, int const to)->int{
+	auto const  
+		end = mask_row.cbegin() + to,
+		it = std::find_if(mask_row.cbegin() + from, end, Is_code_char)
+	;
+
+	return it == end ? -1 : static_cast<int>(it - mask_row.cbegin());
+}
+
 // 단일행에서 여닫는 괄호 사이 [from, to) 가 공백·탭·@뿐인지 — §5.1 내용 없는 괄호쌍 판정.
 auto sak::Is_empty_pair(std::string const &line, int const from, int const to)->bool{
-	for(int cc = from; cc < to; ++cc){
-		char const ic = line[cc];
-
-		if(ic != ' ' && ic != '\t' && ic != '@'){
-			return false;
-		}
-	}
-
-	return true;
+	return First_code_col(line, from, to) < 0;
 }
 
 // @마스크 전체를 스캔해 ()/{}/[]/[[ ]] 짝을 모은다. 짝이 깨지면 그 자리는 버린다.
 // 단일행 빈 괄호(())/{}/[]/[[]]는 §5.1에 따라 괄호 표현이 아니므로 제외한다.
 // (다중행 빈 괄호는 거의 없으니 보수적으로 통과시킨다.)
 auto sak::Match_brackets(Lines const &mask)->std::vector<Bk_pair>{
-	std::vector<Bk_pair> out;
-
 	struct Frame{
 		int r, c, len;
 		char kind;
 	};
 
+	std::vector<Bk_pair> out;
 	std::vector<Frame> st;
-	int const rows = static_cast<int>(mask.size());
 
-	for(int r = 0; r < rows; ++r){
+	for( int r = 0, rows = static_cast<int>(mask.size()); r < rows; ++r ){
 		std::string const &line = mask[r];
-		int const n = static_cast<int>(line.size());
-		int c = 0;
 
-		while(c < n){
+		for( int c = 0, n = static_cast<int>(line.size()); c < n; ){
 			char const ch = line[c];
 
-			if(ch == '[' && c + 1 < n && line[c + 1] == '['){
-				st.push_back({ r, c, 2, 'A' });
-				c += 2;
+			bool const  
+				twin = c + 1 < n && line[c + 1] == ch,
+				attr_open = ch == '[' && twin,
+				attr_close = ch == ']' && twin && !st.empty() && st.back().kind == 'A'
+			;
 
-				continue;
+			char const  
+				want
+				= attr_close ? 'A' : ch == ')' ? '(' : ch == '}' ? '{' : ch == ']' ? '[' : '\0'
+			;
+
+			int const len = attr_open || attr_close ? 2 : 1;
+
+			if(attr_open || ch == '(' || ch == '{' || ch == '['){
+				st.push_back({ r, c, len, attr_open ? 'A' : ch });
 			}
-
-			if(
-				ch == ']' && c + 1 < n && line[c + 1] == ']'
-				&& !st.empty() && st.back().kind == 'A'
-			){
+			else if(want != '\0' && !st.empty() && st.back().kind == want){
 				Frame const f = st.back();
 				st.pop_back();
 
 				if( f.r != r || !Is_empty_pair(line, f.c + f.len, c) ){
-					out.push_back({ f.r, f.c, f.len, r, c, 2, 'A' });
+					out.push_back({ f.r, f.c, f.len, r, c, len, want });
 				}
-
-				c += 2;
-
-				continue;
 			}
 
-			if(ch == '(' || ch == '{' || ch == '['){
-				st.push_back({ r, c, 1, ch });
-				++c;
-
-				continue;
-			}
-
-			if(ch == ')' || ch == '}' || ch == ']'){
-				char const want = ch == ')' ? '(' : ch == '}' ? '{' : '[';
-
-				if(!st.empty() && st.back().kind == want){
-					Frame const f = st.back();
-					st.pop_back();
-
-					if( f.r != r || !Is_empty_pair(line, f.c + f.len, c) ){
-						out.push_back({ f.r, f.c, f.len, r, c, 1, want });
-					}
-				}
-
-				++c;
-
-				continue;
-			}
-
-			++c;
+			c += len;
 		}
 	}
 
@@ -118,16 +96,9 @@ auto sak::Is_virtual_gap_row(Lines const &lines, Lines const &mask, int const r)
 		return false;
 	}
 
-	int const rows = static_cast<int>(lines.size());
-	int d = r + 1;
+	auto const below = std::find_if_not(lines.cbegin() + r + 1, lines.cend(), Is_blank_row);
 
-	while( d < rows && Is_blank_row(lines[d]) ){
-		++d;
-	}
-
-	int hc = 0;
-
-	return d < rows && Label_row(mask, d, hc);
+	return below != lines.cend() && Label_row( mask, static_cast<int>(below - lines.cbegin()) );
 }
 
 void sak::Check_blank_line(
@@ -141,11 +112,9 @@ void sak::Check_blank_line(
 		return; // §5.6 리듬 관할 — ⦄▽ 자리의 공행
 	}
 
-	int const last = static_cast<int>(lines.size()) - 1;
-
 	// 파일 경계 — 첫 행 공행, 그리고 EOF 에 인접한 꼬리 공행(파일 끝 개행 하나 너머의 여분)은 위반.
 	// 그 밖의 자리에서 공행이 연속하는 것은 §9.4 신판에서 허용한다(4연속·연속 금지 조항 폐지).
-	if(row == 0 || row == last){
+	if( row == 0 || row + 1 == static_cast<int>(lines.size()) ){
 		out.push_back({ row, 0, "9.4", "blank line at file boundary" });
 
 		return;
@@ -183,77 +152,47 @@ void sak::Check_close_open_blank_line(
 		return;
 	}
 
-	int const rows = static_cast<int>(lines.size());
-	int const o_ind = Indent_depth(lines[o_row]);
-	int const c_ind = Indent_depth(lines[c_row]);
+	auto const  
+		abuts_f
+		= [&lines, &mask](int const r, int const ind)->bool{
+			return !Is_blank_row(lines[r]) && Has_code(mask[r]) && Indent_depth(lines[r]) == ind;
+		}
+	;
 
-	if(o_row > 0){
-		int const nr = o_row - 1;
-		std::string const &above = mask[nr];
-
-		if( !Is_blank_row(lines[nr]) && Has_code(above) && Indent_depth(lines[nr]) == o_ind ){
-			char const above_last = Last_code_char(above);
-
-			bool const  
-				at_stmt_boundary
-				= (above_last == ';' || above_last == '}')
-				&& !Continues_statement(mask[o_row], false)
-			;
-
-			if(at_stmt_boundary){
-				out.push_back({ o_row, 0, "9.4", "missing blank line above multi-line bracket" });
-			}
+	if(  o_row > 0 && abuts_f( o_row - 1, Indent_depth(lines[o_row]) )  ){
+		if(
+			char const last = Last_code_char(mask[o_row - 1]);
+			(last == ';' || last == '}') && !Continues_statement(mask[o_row], false)
+		){
+			out.push_back({ o_row, 0, "9.4", "missing blank line above multi-line bracket" });
 		}
 	}
 
-	if(c_row + 1 >= rows){
+	int const nr = c_row + 1, tail = c_col + c_len;
+
+	if( nr >= static_cast<int>(lines.size()) ){
 		return;
 	}
 
-	int const nr = c_row + 1;
-	std::string const &below = mask[nr];
+	std::string const &closing = mask[c_row];
 
-	if(kind == '{'){
-		if( !Is_blank_row(lines[nr]) && Has_code(below) && Indent_depth(lines[nr]) == c_ind ){
-			bool const  
-				at_stmt_boundary
-				= !Has_nonsemi_code_after(mask[c_row], c_col + c_len)
-				&& !Continues_statement(below, true)
-			;
+	bool const  
+		stmt_ends
+		= kind == '{' ? !Has_nonsemi_code_after(closing, tail) : Stmt_ends_after(closing, tail)
+	;
 
-			if(at_stmt_boundary){
-				out.push_back({ c_row, 0, "9.4", "missing blank line below multi-line bracket" });
-			}
+	if(stmt_ends){
+		if(  abuts_f( nr, Indent_depth(lines[c_row]) ) && !Continues_statement(mask[nr], true)  ){
+			out.push_back({ c_row, 0, "9.4", "missing blank line below multi-line bracket" });
 		}
-
-		return;
 	}
-
-	if( Stmt_ends_after(mask[c_row], c_col + c_len) ){
-		if( !Is_blank_row(lines[nr]) && Has_code(below) && Indent_depth(lines[nr]) == c_ind ){
-			if( !Continues_statement(below, true) ){
-				out.push_back({ c_row, 0, "9.4", "missing blank line below multi-line bracket" });
-			}
-		}
-
-		return;
-	}
-
-	if( Last_significant_col(mask[c_row]) == c_col + c_len - 1 && Is_blank_row(lines[nr]) ){
+	else if( kind != '{' && Last_significant_col(closing) == tail - 1 && Is_blank_row(lines[nr]) ){
 		bool crossed = false;
 		int const cont = Next_code_row_over_blanks(lines, mask, c_row, crossed);
 
-		if(cont >= 0 && crossed){
-			int const cc = First_significant_col(mask[cont]);
-
-			if( cc >= 0 && is_word_char(mask[cont][cc]) ){
-				for(int b = nr; b < cont; ++b){
-					if( Is_blank_row(lines[b]) ){
-						out.push_back(
-							{ b, 0, "9.4", "blank line inside a break-competition range" }
-						);
-					}
-				}
+		if(  cont >= 0 && crossed && is_word_char( First_code_char(mask[cont]) )  ){
+			for(int b = nr; b < cont; ++b){
+				out.push_back({ b, 0, "9.4", "blank line inside a break-competition range" });
 			}
 		}
 	}
@@ -277,9 +216,9 @@ void sak::Check_multiline_bracket(
 	}
 
 	// (1) 여닫는 행 들여쓰기 동일
-	int const o_ind = Indent_depth(lines[p.o_row]), c_ind = Indent_depth(lines[p.c_row]);
+	int const o_ind = Indent_depth(lines[p.o_row]);
 
-	if(o_ind != c_ind){
+	if( o_ind != Indent_depth(lines[p.c_row]) ){
 		Push_fix(
 			out, { p.c_row, 0, "5.4", "open/close indent differ" },
 			Fix_kind::indent, 0, o_ind
@@ -288,46 +227,33 @@ void sak::Check_multiline_bracket(
 
 	// (2) 여는 괄호가 행 마지막 코드 토큰인지
 	std::string const &o_line = mask[p.o_row];
-	int const o_n = static_cast<int>(o_line.size()), o_end = p.o_col + p.o_len;
 
-	for(int cc = o_end; cc < o_n; ++cc){
-		if( Is_code_char(o_line[cc]) ){
-			out.push_back({ p.o_row, cc, "5.4", "opening bracket not last token" });
-
-			break;
-		}
+	if(
+		int const  
+			cc = First_code_col( o_line, p.o_col + p.o_len, static_cast<int>(o_line.size()) )
+		;
+		cc >= 0
+	){
+		out.push_back({ p.o_row, cc, "5.4", "opening bracket not last token" });
 	}
 
 	// (3) 닫는 괄호가 행 첫 코드 토큰인지
-	std::string const &c_line = mask[p.c_row];
-
-	for(int cc = 0; cc < p.c_col; ++cc){
-		if( Is_code_char(c_line[cc]) ){
-			out.push_back({ p.c_row, cc, "5.4", "closing bracket not first token" });
-
-			break;
-		}
+	if( int const cc = First_code_col(mask[p.c_row], 0, p.c_col); cc >= 0 ){
+		out.push_back({ p.c_row, cc, "5.4", "closing bracket not first token" });
 	}
 
 	// (4) 중간 코드 행 들여쓰기 ≥ 외곽+1.
 	// 단 §5.6 가상 중괄호로 닫혔다 열리는 자리 — case/default/public/private/protected —
 	// 는 외곽과 같은 들여쓰기가 정상이므로 검사 제외한다.
 	for(int r = p.o_row + 1; r < p.c_row; ++r){
-		if( lines[r].empty() || !Has_code(mask[r]) ){
+		std::string const &m = mask[r];
+		int const first = First_significant_col(m);
+
+		if(lines[r].empty() || first < 0){
 			continue;
 		}
 
-		int const ind = Indent_depth(lines[r]);
-
-		std::string const &m = mask[r];
-		int first = 0;
-		int const m_n = static_cast<int>(m.size());
-
-		while( first < m_n && (m[first] == ' ' || m[first] == '\t' || m[first] == '@') ){
-			++first;
-		}
-
-		std::string const head = first < m_n ? Word_at(m, first) : "";
+		std::string const head = Word_at(m, first);
 
 		bool const  
 			virtual_close
@@ -343,13 +269,11 @@ void sak::Check_multiline_bracket(
 
 		// 첫 코드 토큰이 닫는 괄호이면 내부 짝의 close 라인이라 외곽 middle 검사에서 빠진다
 		// (자기 짝의 §5.4 검사에서 다룬다).
-		char const first_c = first < m_n ? m[first] : '\0';
-
-		if(first_c == ')' || first_c == ']' || first_c == '}'){
+		if(char const first_c = m[first]; first_c == ')' || first_c == ']' || first_c == '}'){
 			continue;
 		}
 
-		if(ind < o_ind + 1){
+		if( Indent_depth(lines[r]) < o_ind + 1 ){
 			Push_fix(
 				out, { r, 0, "5.4", "middle line indent insufficient" },
 				Fix_kind::indent, 0, o_ind + 1
@@ -365,26 +289,29 @@ void sak::Check_virtual_brace(
 	Lines const &lines, Lines const &mask,
 	std::vector<Bk_pair> const &pairs, std::vector<Violation> &out
 ){
-	int const rows = static_cast<int>(lines.size());
-
-	for(int r = 0; r < rows; ++r){
-		if( int head_col = 0; !Label_row(mask, r, head_col) ){
+	for( int r = 0, rows = static_cast<int>(lines.size()); r < rows; ++r ){
+		if( !Label_row(mask, r) ){
 			continue;
 		}
 
-		Bk_pair const *inner = nullptr;
-
-		for(Bk_pair const &p : pairs){
-			if(p.kind != '{' || p.o_row >= r || p.c_row <= r){
-				continue;
+		auto const  
+			enclosing_row_f
+			= [r](Bk_pair const &p)->int{
+				return p.kind == '{' && p.o_row < r && r < p.c_row ? p.o_row : -1;
 			}
+		;
 
-			if(!inner || p.o_row > inner->o_row){
-				inner = &p;
-			}
-		}
+		auto const  
+			inner
+			= std::max_element(
+				pairs.cbegin(), pairs.cend(),
+				[&enclosing_row_f](Bk_pair const &a, Bk_pair const &b)->bool{
+					return enclosing_row_f(a) < enclosing_row_f(b);
+				}
+			)
+		;
 
-		if(!inner){
+		if( inner == pairs.cend() || enclosing_row_f(*inner) < 0 ){
 			continue;
 		}
 
@@ -401,20 +328,18 @@ void sak::Check_virtual_brace(
 		// 위 첫 비공행이 여는 `{`(빈 첫 구간) 또는 다른 라벨(빈 낙하 구간)이면 붕괴로 공행 0,
 		// 내용 행이면 공행 정확히 1 을 요구한다. 첫 비공행이 주석·전처리면 보수적으로 침묵한다.
 		// 개행 삽입·삭제는 edit 이 못 하므로 힌트 없이 [manual] 로 남긴다.
-		int p = r - 1;
-		int blanks = 0;
+		auto const upward = std::make_reverse_iterator(lines.cbegin() + r);
 
-		while( p >= 0 && Is_blank_row(lines[p]) ){
-			++blanks;
-			--p;
-		}
+		int const  
+			blanks
+			= static_cast<int>( std::find_if_not(upward, lines.crend(), Is_blank_row) - upward ),
+			above = r - 1 - blanks
+		;
 
-		if( p >= inner->o_row && Has_code(mask[p]) ){
-			int hc = 0;
-			bool const empty_section = p == inner->o_row || Label_row(mask, p, hc);
-			int const want = empty_section ? 0 : 1;
+		if( above >= inner->o_row && Has_code(mask[above]) ){
+			bool const empty_section = above == inner->o_row || Label_row(mask, above);
 
-			if(blanks != want){
+			if( blanks != (empty_section ? 0 : 1) ){
 				out.push_back(
 					{
 						r, r_ind, "5.6",
@@ -438,18 +363,13 @@ void sak::Check_attribute_close(
 	}
 
 	std::string const &c_line = mask[p.c_row];
-	int const c_n = static_cast<int>(c_line.size()), c_end = p.c_col + p.c_len;
 
-	for(int cc = c_end; cc < c_n; ++cc){
-		if( Is_code_char(c_line[cc]) ){
-			if( is_word_char(c_line[cc]) ){
-				out.push_back(
-					{ p.c_row, cc, "4.3", "']]' before an operand: it must end the line" }
-				);
-			}
-
-			break;
-		}
+	if(
+		int const  
+			cc = First_code_col( c_line, p.c_col + p.c_len, static_cast<int>(c_line.size()) )
+		;
+		cc >= 0 && is_word_char(c_line[cc])
+	){
+		out.push_back({ p.c_row, cc, "4.3", "']]' before an operand: it must end the line" });
 	}
 }
-

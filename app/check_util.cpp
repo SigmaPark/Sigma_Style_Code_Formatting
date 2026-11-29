@@ -371,8 +371,8 @@ auto sak::Is_code_char(char const ch)->bool{
 }
 
 // 행 r 이 가상 중괄호의 라벨 행인가 — `case`/`default`, 또는 `:` 를 뒤에 둔 접근 지정자.
-// 라벨 행이면 그 첫 의미 열을 head_col 에 채우고 true. (§5.6 리듬·닫힘 판정에 공유.)
-auto sak::Label_row(Lines const &mask, int const r, int &head_col)->bool{
+// (§5.6 리듬·닫힘 판정에 공유.)
+auto sak::Label_row(Lines const &mask, int const r)->bool{
 	if( r < 0 || r >= static_cast<int>(mask.size()) ){
 		return false;
 	}
@@ -399,15 +399,10 @@ auto sak::Label_row(Lines const &mask, int const r, int &head_col)->bool{
 
 	bool const  
 		is_case_or_default = head == "case" || head == "default",
-		is_access = head == "public" || head == "private" || head == "protected",
-		is_label = is_case_or_default || (is_access && colon_follows_f())
+		is_access = head == "public" || head == "private" || head == "protected"
 	;
 
-	if(is_label){
-		head_col = first;
-	}
-
-	return is_label;
+	return is_case_or_default || (is_access && colon_follows_f());
 }
 
 // 행의 [col, col+len) 바이트를 뜬다.
@@ -430,4 +425,3 @@ auto sak::Continues_statement(std::string const &mask_line, bool const with_whil
 		|| ( with_while && Starts_with_keyword(mask_line, "while") )
 	;
 }
-

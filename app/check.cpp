@@ -65,15 +65,7 @@ auto sak::check_lines(
 	Check_cbracket_blank_line(lines, mask, cut_mask, pairs, out);
 
 	// 표기 판정 — 꺾쇠 검사보다 먼저 돌린다. 꺾쇠의 정체는 이제 표기가 판정하기 때문이다.
-	std::vector<Adj_tok> const  
-		toks
-		= [&mask, &segs]()->std::vector<Adj_tok>{
-			std::vector<Adj_tok> t = Tokenize_file(mask, segs);
-			Adjudicate_tokens(t);
-
-			return t;
-		}()
-	;
+	std::vector<Adj_tok> const toks = Adjudicated_tokens(mask, segs);
 
 	// 꺾쇠 짝은 세 출처를 합친다 — 레거시 키워드 앵커·닫힘 신호 앵커에, 표기 판정이 확정한
 	// 짝(나체 꺾쇠·괄호 속 중첩 꺾쇠까지)을 얹는다.
@@ -184,4 +176,3 @@ auto sak::check_lines(
 
 	return out;
 }
-

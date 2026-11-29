@@ -109,15 +109,7 @@ auto sak::Fixable(
 	Seg_lines const segs = scan_lines(lines);
 
 	// 신호 공백 불가침 — 판정에 참여하는 공백의 유무를 자동교정이 뒤집어선 안 된다.
-	std::vector<Adj_tok> const  
-		toks
-		= [mask = render_mask(lines, segs), &segs]()->std::vector<Adj_tok>{
-			std::vector<Adj_tok> t = Tokenize_file(mask, segs);
-			Adjudicate_tokens(t);
-
-			return t;
-		}()
-	;
+	std::vector<Adj_tok> const toks = Adjudicated_tokens( render_mask(lines, segs), segs );
 
 	std::vector<Violation> out;
 
@@ -253,4 +245,3 @@ auto sak::edit_lines(
 		}
 	;
 }
-

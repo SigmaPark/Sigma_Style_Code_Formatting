@@ -90,7 +90,7 @@ namespace sak{
 	auto Continues_statement(std::string const &mask_line, bool const with_while)->bool;
 	auto Has_nonsemi_code_after(std::string const &mask_line, int const pos)->bool;
 	auto Stmt_ends_after(std::string const &mask_line, int const pos)->bool;
-	auto Label_row(Lines const &mask, int const r, int &head_col)->bool;
+	auto Label_row(Lines const &mask, int const r)->bool;
 
 	auto Next_code_row_over_blanks(
 		Lines const &lines, Lines const &mask, int const from, bool &crossed_blank
@@ -224,8 +224,7 @@ namespace sak{
 	//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
 	// check_adjudicate.cpp — 표기 판정 스트림 (파일 전역 토큰화·§4 분류 확정).
-	auto Tokenize_file(Lines const &mask, Seg_lines const &segs)->std::vector<Adj_tok>;
-	void Adjudicate_tokens(std::vector<Adj_tok> &toks);
+	auto Adjudicated_tokens(Lines const &mask, Seg_lines const &segs)->std::vector<Adj_tok>;
 	auto Adjudicated_angles(std::vector<Adj_tok> const &toks)->std::vector<Angle_pair>;
 	//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
@@ -309,4 +308,3 @@ struct sak::Adj_tok{
 	int gl, gr; // 인접 공백 폭(행을 넘으면 개행이 공백을 대신하므로 1). 이웃이 없으면 -1
 	int el, er; // §5.3 투명성을 적용한 유효 이웃의 인덱스(감싸는 괄호는 이웃이 아니다). 없으면 -1
 };
-

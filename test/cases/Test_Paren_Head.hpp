@@ -10,4 +10,3 @@
 namespace sakt{
 	H2U_HOW2USE_CLASS(Test_, Paren_Head, /**/);
 }
-
