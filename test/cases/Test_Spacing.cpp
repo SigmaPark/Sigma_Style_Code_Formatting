@@ -184,6 +184,28 @@ static auto Name_angle_number_suspect()->void{
 
 	H2U_ASSERT( sakt::matches(got, want) );
 }
+
+static auto Prefixed_char_then_cramped_comma()->void{
+	Lines const snippet = { "f(u8'a',b);", "f(case'a',b);" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("8.4", 0, "8.4", 1);
+
+	sakt::render_case(L"`,` right after `u8'a'` / `case'a'` - still flagged", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Digit_separator_then_cramped_comma()->void{
+	Lines const snippet = { "f(1'000,b);", "f(0xAB'CD'EF,b);" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("8.4", 0, "8.4", 1);
+
+	sakt::render_case(L"`,` right after a digit-separated literal - still flagged", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
 H2U_HOW2USE_TESTS(sakt::Test_, Spacing, /**/){
@@ -200,5 +222,7 @@ H2U_HOW2USE_TESTS(sakt::Test_, Spacing, /**/){
 	::Exponent_lookalike_name_tail,
 	::Number_times_name_clean,
 	::Name_times_name_suspect,
-	::Name_angle_number_suspect
+	::Name_angle_number_suspect,
+	::Prefixed_char_then_cramped_comma,
+	::Digit_separator_then_cramped_comma
 };

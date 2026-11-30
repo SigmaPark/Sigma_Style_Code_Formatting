@@ -179,6 +179,52 @@ static auto Fingerprint_ok()->void{
 	H2U_ASSERT( sakt::matches(got, want) );
 }
 
+static auto Prefixed_char_literal_ok()->void{
+	Lines const  
+		snippet
+		= {
+			"auto g(int const x)->int{",
+			"\tchar8_t const a = u8'a';",
+			"\twchar_t const b = L'b';",
+			"\tchar16_t const c = u'c';",
+			"\tchar32_t const d = U'd';",
+			"",
+			"\tswitch(x){",
+			"\tcase'a':",
+			"\t\treturn a + b;",
+			"",
+			"\tdefault:",
+			"\t\treturn c + d;",
+			"\t}",
+			"}"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(L"char literals behind `u8`, `L`, `u`, `U` and `case` - clean", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Digit_separator_ok()->void{
+	Lines const  
+		snippet
+		= {
+			"int const n = 1'000 + 0xFF'FF + 0b1010'0101 + 0xAB'CD'EF;",
+			"double const e = 1'000e-3f + 1.000'5 + .5'5;"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(L"digit separators inside numeric literals - clean", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
 H2U_HOW2USE_TESTS(sakt::Test_, Silent_Cases, /**/){
@@ -191,5 +237,7 @@ H2U_HOW2USE_TESTS(sakt::Test_, Silent_Cases, /**/){
 	::Return_brace_ok,
 	::Trailing_single_ok,
 	::Brace_comma_args_ok,
-	::Fingerprint_ok
+	::Fingerprint_ok,
+	::Prefixed_char_literal_ok,
+	::Digit_separator_ok
 };
