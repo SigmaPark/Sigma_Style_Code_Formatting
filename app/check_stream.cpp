@@ -21,6 +21,12 @@ namespace sak{
 	static auto Shielded(std::vector<Shield> const &shields, Adj_tok const &t)->bool;
 	static auto Var_decl_close_semi(std::string const &m, int const from)->int;
 
+	static auto Closes_ternary(std::vector<Adj_tok> const &toks, int const colon)->bool;
+
+	static auto Colon_inline_body(
+		std::vector<Adj_tok> const &toks, int const colon, int const last
+	)->int;
+
 	static auto Build_shields(
 		Lines const &mask, std::vector<Adj_tok> const &toks,
 		std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles
@@ -244,6 +250,82 @@ auto sak::Var_decl_close_semi(std::string const &m, int const from)->int{
 	return -1;
 }
 
+auto sak::Closes_ternary(std::vector<Adj_tok> const &toks, int const colon)->bool{
+	for(int k = colon - 1, colons = 0; k >= 0; --k){
+		std::string const &x = toks[k].text;
+
+		if(toks[k].cls == Adj_cls::semi || x == "{" || x == "}"){
+			return false;
+		}
+
+		if(x == ":"){
+			++colons;
+		}
+		else if(x == "?" && colons-- == 0){
+			return true;
+		}
+	}
+
+	return false;
+}
+
+auto sak::Colon_inline_body(
+	std::vector<Adj_tok> const &toks, int const colon, int const last
+)->int{
+	if( Closes_ternary(toks, colon) ){
+		return -1;
+	}
+
+	bool const ctor = colon > 0 && toks[colon - 1].text == ")";
+
+	auto const  
+		close_f
+		= [&toks, last](int const open)->int{
+			for(int j = open, depth = 0; j <= last; ++j){
+				if(toks[j].cls == Adj_cls::open_b){
+					++depth;
+				}
+				else if(toks[j].cls == Adj_cls::close_b && --depth == 0){
+					return j;
+				}
+			}
+
+			return -1;
+		}
+	;
+
+	for(int j = colon + 1; j <= last; ++j){
+		Adj_tok const &t = toks[j];
+
+		if(t.cls == Adj_cls::semi || t.cls == Adj_cls::close_b){
+			return -1;
+		}
+
+		if(t.cls != Adj_cls::open_b){
+			continue;
+		}
+
+		int const close = close_f(j);
+
+		if(close < 0){
+			return -1;
+		}
+
+		bool const  
+			ends_row = close == last || (close + 1 == last && toks[last].cls == Adj_cls::semi),
+			member_init = ctor && toks[j - 1].cls == Adj_cls::word
+		;
+
+		if(t.text == "{" && ends_row && !member_init){
+			return j;
+		}
+
+		j = close;
+	}
+
+	return -1;
+}
+
 // §6.2 — 단일행 괄호(실괄호·낫괄호)의 안은 통째로 하나의 피연산 토큰이라 개행 경쟁에
 // 노출되지 않는다. 경쟁 판정이 보지 말아야 할 안쪽 구간들을 차폐면으로 모은다.
 //   · 단일행 실괄호·꺾쇠의 안.
@@ -304,6 +386,9 @@ auto sak::Build_shields(
 
 		if(last > i && toks[last].cls == Adj_cls::open_b && toks[last].text == "{"){
 			shields.push_back({ toks[i].row, toks[i].col, toks[last].col });
+		}
+		else if( int const body = Colon_inline_body(toks, i, last); body >= 0 ){
+			shields.push_back({ toks[i].row, toks[i].col, toks[body].col });
 		}
 	}
 

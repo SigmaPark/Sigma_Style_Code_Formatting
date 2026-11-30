@@ -200,6 +200,56 @@ static auto Ctor_init_glued_bad()->void{
 	H2U_ASSERT( sakt::matches(got, want) );
 }
 
+static auto Cbracket_inline_body_ok()->void{
+	Lines const  
+		snippet
+		= {
+			"Foo::Foo(int a, int b)",
+			": _x(a), _y(b){}",
+			"",
+			"Foo::Foo(int a)",
+			": _x(a), _y{ 0 }{ run(); }",
+			"",
+			"class Bar",
+			": public Base_a, public Base_b{};",
+			"",
+			"enum class Tone",
+			": int{ low, high };"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(
+		L"single-line colon cbracket closed by a single-line body - clean", snippet, got
+	);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Ctor_init_wrapped_empty_body_bad()->void{
+	Lines const snippet = { "Foo::Foo(int a)", ": _x(a), _y(a),", "\t_z(a){}" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("5.5", 1, "5.5", 2);
+
+	sakt::render_case(L"ctor init-list wrapped before an empty body - flagged", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Ternary_colon_inline_brace_bad()->void{
+	Lines const snippet = { "void f(){", "\tx", "\t= c ? a", "\t: b, y = T{};", "}" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("9.2", 3, "9.2", 3);
+
+	sakt::render_case(L"`,` and `=` after a multi-line ternary `:` - flagged", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
 static auto Angle_decl_glued_bad()->void{
 	Lines const  
 		snippet
@@ -237,5 +287,8 @@ H2U_HOW2USE_TESTS(sakt::Test_, Inline_Type, /**/){
 	::Ternary_in_call_ok,
 	::Ternary_in_subscript_ok,
 	::Ctor_init_glued_bad,
+	::Cbracket_inline_body_ok,
+	::Ctor_init_wrapped_empty_body_bad,
+	::Ternary_colon_inline_brace_bad,
 	::Angle_decl_glued_bad
 };
