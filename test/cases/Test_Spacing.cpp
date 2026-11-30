@@ -138,6 +138,52 @@ static auto Exponent_lookalike_name_tail()->void{
 
 	H2U_ASSERT( sakt::matches(got, want) );
 }
+
+static auto Number_times_name_clean()->void{
+	Lines const  
+		snippet
+		= {
+			"auto g(double const t)->void{",
+			"\tf(5 * t);",
+			"\tf(t * 5);",
+			"\tv = Vec3(0.5 * t, .3 * t, 1'000 * t);",
+			"\th(t, 0x1F & t);",
+			"}"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(L"a number next to `*` / `&` is never a type - clean", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Name_times_name_suspect()->void{
+	Lines const snippet = { "auto g(double const t)->void{", "\tf(T * t);", "}" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_suspect("8.4", 1);
+
+	sakt::render_case(L"`f(T * t)` - suspect (`T` may be a type)", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Name_angle_number_suspect()->void{
+	Lines const snippet = { "auto g(double const t)->void{", "\tf(a < 5 > t);", "}" };
+
+	auto const got = sakt::run_sak(snippet);
+
+	std::vector<sakt::Expect> const  
+		want{  { "8.4", 1, V_cat::suspect }, { "8.4", 1, V_cat::suspect }  }
+	;
+
+	sakt::render_case(L"`a < 5 > t` - suspect (a number can be a template argument)", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
 H2U_HOW2USE_TESTS(sakt::Test_, Spacing, /**/){
@@ -151,5 +197,8 @@ H2U_HOW2USE_TESTS(sakt::Test_, Spacing, /**/){
 	::Call_spaced_paren_2,
 	::Exponent_literal_clean,
 	::Exponent_lookalike_word,
-	::Exponent_lookalike_name_tail
+	::Exponent_lookalike_name_tail,
+	::Number_times_name_clean,
+	::Name_times_name_suspect,
+	::Name_angle_number_suspect
 };

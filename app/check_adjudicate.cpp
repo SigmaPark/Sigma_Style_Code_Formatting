@@ -18,6 +18,7 @@ namespace sak{
 	static auto Is_preproc_row(Seg_lines const &segs, int const row)->bool;
 	static auto Is_literal_seg(Seg_kind const kind)->bool;
 	static auto Is_keyword(std::string const &w)->bool;
+	static auto Is_number(std::string const &w)->bool;
 	static auto Is_unary_prefix(std::string const &t)->bool;
 	static auto Tokenize_file(Lines const &mask, Seg_lines const &segs)->std::vector<Adj_tok>;
 	static void Adjudicate_tokens(std::vector<Adj_tok> &toks);
@@ -208,6 +209,10 @@ auto sak::Is_keyword(std::string const &w)->bool{
 	;
 }
 
+auto sak::Is_number(std::string const &w)->bool{
+	return !w.empty() && (  std::isdigit( static_cast<unsigned char>(w[0]) ) || w[0] == '.'  );
+}
+
 // 단항으로 표현식을 열 수 있는 기호형 토큰인가 — 피연산자 머리 판정에 쓴다.
 auto sak::Is_unary_prefix(std::string const &t)->bool{
 	return
@@ -246,9 +251,16 @@ void sak::Mark_suspects(std::vector<Adj_tok> &toks, std::vector<int> const &dep)
 	;
 
 	auto const  
-		is_name_f
+		is_word_f
 		= [&toks](int const j)->bool{
 			return j >= 0 && toks[j].cls == Adj_cls::word && !Is_keyword(toks[j].text);
+		}
+	;
+
+	auto const  
+		is_name_f
+		= [&toks, &is_word_f](int const j)->bool{
+			return is_word_f(j) && !Is_number(toks[j].text);
 		}
 	;
 
@@ -309,7 +321,7 @@ void sak::Mark_suspects(std::vector<Adj_tok> &toks, std::vector<int> const &dep)
 		}
 
 		// (3) — `단어 < 단어 > 단어` 꼴. 두 비교 연산자를 함께 지목한다.
-		if(t.cls == Adj_cls::bidir && t.text == "<" && word_l && word_r){
+		if( t.cls == Adj_cls::bidir && t.text == "<" && word_l && is_word_f(t.er) ){
 			int const j = t.er + 1;
 
 			if(
@@ -393,10 +405,7 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 				return false;
 			}
 
-			return
-				t.cls != Adj_cls::word
-				|| (  !std::isdigit( static_cast<unsigned char>(t.text[0]) ) && t.text[0] != '.'  )
-			;
+			return t.cls != Adj_cls::word || !Is_number(t.text);
 		}
 	;
 
