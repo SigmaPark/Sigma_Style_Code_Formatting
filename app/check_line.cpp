@@ -6,6 +6,7 @@
 #include "check_internal.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -20,6 +21,8 @@ namespace sak{
 
 	static auto is_basic_type(std::string const &w)->bool;
 	static auto Token_text(std::string const &mask, Tok_8_3 const &t)->std::string;
+	static auto is_number_start(std::string const &mask, int const i)->bool;
+	static auto Number_end(std::string const &mask, int const i)->int;
 }
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
@@ -351,6 +354,41 @@ void sak::Check_continuation_cohesion(
 	}
 }
 
+auto sak::is_number_start(std::string const &mask, int const i)->bool{
+	auto const  
+		digit_f
+		= [&mask](int const k)->bool{
+			return
+				k < static_cast<int>(mask.size())
+				&& std::isdigit( static_cast<unsigned char>(mask[k]) )
+			;
+		}
+	;
+
+	return digit_f(i) || ( mask[i] == '.' && digit_f(i + 1) );
+}
+
+auto sak::Number_end(std::string const &mask, int const i)->int{
+	int const n = static_cast<int>(mask.size());
+	int k = i + 1;
+
+	for(; k < n; ++k){
+		char const c = mask[k], prev = mask[k - 1];
+
+		bool const  
+			exp_mark = std::string_view("eEpP").find(prev) != std::string_view::npos,
+			sign = (c == '+' || c == '-') && exp_mark,
+			digit_sep = c == '\'' && k + 1 < n && is_word_char(mask[k + 1])
+		;
+
+		if( !is_word_char(c) && c != '.' && !sign && !digit_sep ){
+			break;
+		}
+	}
+
+	return k;
+}
+
 // @마스크 한 행을 토큰열로 변환. 더 긴 모양 우선 매칭, 의심 자리는 모두 skip.
 // CUDA <<< >>> 와 [[ ]] 는 한 덩이 괄호로 본다(§5). `::` 는 범위해결(양방향)과 전역(단방향)
 // 분리가 의미적이라, && << >> 는 분류 모호(우값참조·템플릿 닫힘·스트림 vs 시프트)라,
@@ -397,6 +435,10 @@ auto sak::Tokenize_8_3(std::string const &mask)->std::vector<Tok_8_3>{
 		Tok_8_3 const  
 			t
 			= [&mask, i]()->Tok_8_3{
+				if( is_number_start(mask, i) ){
+					return{ i, Number_end(mask, i) - i, Tk_cls::word };
+				}
+
 				if( is_word_char(mask[i]) ){
 					auto const end = std::find_if_not(mask.cbegin() + i, mask.cend(), is_word_char);
 

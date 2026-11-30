@@ -95,6 +95,49 @@ static auto Call_spaced_paren_2()->void{
 
 	H2U_ASSERT( sakt::matches(got, want) );
 }
+
+static auto Exponent_literal_clean()->void{
+	Lines const  
+		snippet
+		= {
+			"double const a = 1e-6;",
+			"double const b = 2.5e+3;",
+			"double const c = .5e-3 * 2;",
+			"double const d = 0x1.8p-3;",
+			"double const e = 1'000e-3f;",
+			"double const f = 1.E+10L - a;"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(L"exponent signs inside floating literals - clean", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Exponent_lookalike_word()->void{
+	Lines const snippet = { "int const s = e-6;" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("8.4", 0, "8.4", 0);
+
+	sakt::render_case(L"`e-6` - flagged (`e` is a name, so `-` is an operator)", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Exponent_lookalike_name_tail()->void{
+	Lines const snippet = { "int const q = x1e-6;" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("8.4", 0, "8.4", 0);
+
+	sakt::render_case(L"`x1e-6` - flagged (`x1e` is a name, not a literal)", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
 H2U_HOW2USE_TESTS(sakt::Test_, Spacing, /**/){
@@ -105,5 +148,8 @@ H2U_HOW2USE_TESTS(sakt::Test_, Spacing, /**/){
 	::Assign_missing_before,
 	::Call_spaced_paren,
 	::Call_clean,
-	::Call_spaced_paren_2
+	::Call_spaced_paren_2,
+	::Exponent_literal_clean,
+	::Exponent_lookalike_word,
+	::Exponent_lookalike_name_tail
 };

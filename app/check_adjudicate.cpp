@@ -395,7 +395,7 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 
 			return
 				t.cls != Adj_cls::word
-				|| !std::isdigit( static_cast<unsigned char>(t.text[0]) )
+				|| (  !std::isdigit( static_cast<unsigned char>(t.text[0]) ) && t.text[0] != '.'  )
 			;
 		}
 	;
