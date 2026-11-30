@@ -5,11 +5,19 @@
 
 #include "check_internal.hpp"
 
+#include <algorithm>
+#include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sak{
 	static auto Closer_of(char const open)->char;
+
+	static auto Ctrl_body(
+		Lines const &mask, int const max_row, std::string const &word, int &row, int &col
+	)->bool;
+
 	static auto is_basic_type(std::string const &w)->bool;
 	static auto Token_text(std::string const &mask, Tok_8_3 const &t)->std::string;
 }
@@ -17,12 +25,8 @@ namespace sak{
 
 // §1.1 행 표시 폭 100 초과 (raw 행).
 void sak::Check_width(std::string const &line, int const row, std::vector<Violation> &out){
-	std::size_t const w = Display_width(line);
-
-	if(w > 100){
-		std::string const msg = "width " + std::to_string(w) + " > 100";
-
-		out.push_back({ row, 100, "1.1", msg });
+	if( std::size_t const w = Display_width(line); w > 100 ){
+		out.push_back( { row, 100, "1.1", "width " + std::to_string(w) + " > 100" } );
 	}
 }
 
@@ -33,20 +37,13 @@ void sak::Check_indent(std::string const &line, int const row, std::vector<Viola
 		return;
 	}
 
-	int const n = static_cast<int>(line.size());
 	int p = 0;
 
-	while(true){
-		int const len = Indent_unit_at(line, p);
-
-		if(len == 0){
-			break;
-		}
-
+	while( int const len = Indent_unit_at(line, p) ){
 		p += len;
 	}
 
-	if(p < n && line[p] == ' '){
+	if(line[p] == ' '){
 		out.push_back({ row, p, "1.3", "space in indentation" });
 	}
 }
@@ -58,219 +55,147 @@ void sak::Check_indent(std::string const &line, int const row, std::vector<Viola
 
 // §8.2 들여쓰기 이외 용도의 탭 (@마스크). 행 머리(탭·공백 4칸이 섞일 수 있다) 이후의 탭은 위반.
 void sak::Check_tab_use(std::string const &mask, int const row, std::vector<Violation> &out){
-	if( Is_blank_row(mask) ){
-		return;
-	}
-
-	int const n = static_cast<int>(mask.size());
-	int p = 0;
-
-	while( p < n && (mask[p] == '\t' || mask[p] == ' ') ){
-		++p;
-	}
-
-	while(p < n){
-		if(mask[p] == '\t'){
-			out.push_back({ row, p, "8.2", "tab outside indentation" });
-		}
-
-		++p;
+	for(
+		std::size_t p = mask.find( '\t', mask.find_first_not_of(" \t") );
+		p != std::string::npos;
+		p = mask.find('\t', p + 1)
+	){
+		out.push_back( { row, static_cast<int>(p), "8.2", "tab outside indentation" } );
 	}
 }
 
 // §8.2 공백 4칸 이상 연속 (@마스크). 선두 들여쓰기 구역은 §1.3 소관이라 건너뛴다.
 void sak::Check_space_run(std::string const &mask, int const row, std::vector<Violation> &out){
-	if( Is_blank_row(mask) ){
-		return;
-	}
+	for(
+		std::size_t b = mask.find( ' ', mask.find_first_not_of(" \t") ), e;
+		b != std::string::npos;
+		b = mask.find(' ', e)
+	){
+		e = std::min( mask.find_first_not_of(' ', b), mask.size() );
 
-	int const n = static_cast<int>(mask.size());
-	int p = 0;
-
-	while( p < n && (mask[p] == '\t' || mask[p] == ' ') ){
-		++p;
-	}
-
-	while(p < n){
-		if(mask[p] != ' '){
-			++p;
-			continue;
-		}
-
-		int const begin = p;
-
-		while(p < n && mask[p] == ' '){
-			++p;
-		}
-
-		if(p - begin >= 4){
-			out.push_back({ row, begin, "8.2", "4 or more consecutive spaces" });
+		if(e - b >= 4){
+			out.push_back( { row, static_cast<int>(b), "8.2", "4 or more consecutive spaces" } );
 		}
 	}
 }
 
 // 여는 괄호에 대응하는 닫는 괄호.
 auto sak::Closer_of(char const open)->char{
-	if(open == '('){
-		return ')';
-	}
-
-	if(open == '['){
-		return ']';
-	}
-
-	return '}';
+	return open == '(' ? ')' : open == '[' ? ']' : '}';
 }
 
 // §8.5 한 행 안 중첩 괄호의 안쪽 공백 (@마스크). ( ) [ ] { } 만 대상.
 // 같은 종류 중첩 단계로 n 결정: ()[] 는 n=단계, {} 는 n=단계+1.
-// < > 와 [[ ]] 와 다중행 괄호는 제외(에이전트 몫).
+// < > 와 [[ ]] 와 다중행 괄호는 제외(에이전트 몫). 짝이 어긋나면 그 행은 침묵한다.
 // 내용 없는 괄호쌍(§8.5) — 안이 모두 공백이면 그 공백을 지우고(n=0, 중괄호도 예외 없음)
 // 중첩 단계에도 세지 않는다. 문자가 곧바로 인접한 빈 쌍은 검사할 것이 없어 그대로 지나친다.
 void sak::Check_inner_space(std::string const &mask, int const row, std::vector<Violation> &out){
 	struct Frame{
 		char open;
-		int col;
-		int child;   // 안에 든 같은 종류 비어있지 않은 짝의 최대 단계 (없으면 -1)
+		int col, child;
 	};
 
 	struct Pair{
-		char open;
-		int from, to;
-		int stage;
-		bool blank;   // 안이 모두 공백 — 지워야 할 자리
+		int from, to, want;
+		bool blank;
 	};
 
-	int const n = static_cast<int>(mask.size());
 	std::vector<Frame> stack;
 	std::vector<Pair> pairs;
-	bool aborted = false;
-	int i = 0;
 
-	while(i < n){
+	for( int i = 0, n = static_cast<int>(mask.size()); i < n; ++i ){
 		char const c = mask[i];
 
-		// [[ ... ]] 어트리뷰트는 별도 괄호류라 §8.5 공식 밖 → 통째로 건너뛴다.
-		if(c == '[' && i + 1 < n && mask[i + 1] == '['){
-			int j = i + 2;
+		if( mask.compare(i, 2, "[[") == 0 ){
+			std::size_t const e = mask.find("]]", i + 2);
 
-			while( j + 1 < n && !(mask[j] == ']' && mask[j + 1] == ']') ){
-				++j;
+			if(e == std::string::npos){
+				return;
 			}
 
-			if(j + 1 >= n){
-				aborted = true;
-
-				break;
-			}
-
-			i = j + 2;
-
-			continue;
+			i = static_cast<int>(e) + 1;
 		}
-
-		if(c == '(' || c == '[' || c == '{'){
+		else if(c == '(' || c == '[' || c == '{'){
 			stack.push_back({ c, i, -1 });
-			++i;
-
-			continue;
 		}
-
-		if(c == ')' || c == ']' || c == '}'){
-			if(stack.empty()){
-				++i;
-
-				continue;
-			}
-
+		else if( (c == ')' || c == ']' || c == '}') && !stack.empty() ){
 			if( c != Closer_of(stack.back().open) ){
-				aborted = true;
-
-				break;
+				return;
 			}
 
 			Frame const top = stack.back();
+
 			stack.pop_back();
 
-			if(i > top.col + 1){
-				bool blank = true;
-
-				for(int cc = top.col + 1; cc < i && blank; ++cc){
-					blank = mask[cc] == ' ';
-				}
-
-				int const stage = blank || top.child < 0 ? 0 : top.child + 1;
-
-				pairs.push_back({ top.open, top.col, i, stage, blank });
-
-				int k = blank ? -1 : static_cast<int>(stack.size()) - 1;
-
-				while(k >= 0){
-					if(stack[k].open == top.open){
-						if(stage > stack[k].child){
-							stack[k].child = stage;
-						}
-
-						break;
-					}
-
-					--k;
-				}
+			if(i == top.col + 1){
+				continue;
 			}
 
-			++i;
+			bool const blank = static_cast<int>( mask.find_first_not_of(' ', top.col + 1) ) == i;
+			int const stage = blank ? 0 : top.child + 1;
 
-			continue;
+			pairs.push_back({ top.col, i, blank ? 0 : top.open == '{' ? stage + 1 : stage, blank });
+
+			auto const  
+				kin
+				= std::find_if(
+					stack.rbegin(), stack.rend(),
+					[&top](Frame const &f)->bool{ return f.open == top.open; }
+				)
+			;
+
+			if(!blank && kin != stack.rend() && stage > kin->child){
+				kin->child = stage;
+			}
 		}
-
-		++i;
-	}
-
-	if(aborted){
-		return;
 	}
 
 	for(Pair const &pr : pairs){
-		int const want = pr.blank ? 0 : pr.open == '{' ? pr.stage + 1 : pr.stage;
-
 		std::string const  
 			msg
 			= pr.blank
 			? std::string("empty bracket pair must have no inner space")
-			: "inner space must be " + std::to_string(want)
+			: "inner space must be " + std::to_string(pr.want)
 		;
 
-		int after = 0;
+		int const  
+			after = static_cast<int>( mask.find_first_not_of(' ', pr.from + 1) ) - (pr.from + 1),
+			before = pr.to - 1 - static_cast<int>( mask.find_last_not_of(' ', pr.to - 1) )
+		;
 
-		while(pr.from + 1 + after < n && mask[pr.from + 1 + after] == ' '){
-			++after;
+		if(after != pr.want){
+			Push_fix(out, { row, pr.from, "8.5", msg }, Fix_kind::gap_right, pr.from + 1, pr.want);
 		}
 
-		int before = 0;
-
-		while(pr.to - 1 - before > pr.from && mask[pr.to - 1 - before] == ' '){
-			++before;
-		}
-
-		if(after != want){
-			Push_fix(out, { row, pr.from, "8.5", msg }, Fix_kind::gap_right, pr.from + 1, want);
-		}
-
-		if(before != want){
-			Push_fix(out, { row, pr.to, "8.5", msg }, Fix_kind::gap_left, pr.to, want);
+		if(before != pr.want){
+			Push_fix(out, { row, pr.to, "8.5", msg }, Fix_kind::gap_left, pr.to, pr.want);
 		}
 	}
 }
 
+// 제어 키워드 word 의 본문이 시작하는 자리로 (row,col) 을 옮긴다. if/for/while/switch 는 조건
+// ')' 다음을, do/else 는 키워드 다음을 본다(최대 max_row 행). 본문을 찾으면 true.
+auto sak::Ctrl_body(
+	Lines const &mask, int const max_row, std::string const &word, int &row, int &col
+)->bool{
+	if(word == "do" || word == "else"){
+		return Next_code(mask, max_row, row, col);
+	}
+
+	return
+		(word == "if" || word == "for" || word == "while" || word == "switch")
+		&& Next_code(mask, max_row, row, col) && mask[row][col] == '('
+		&& Match_paren(mask, max_row, row, col) && Next_code(mask, max_row, row, ++col)
+	;
+}
+
 // §3 제어문 중괄호 강제 (@마스크 + 인접 행). 키워드 다음 본문이 '{' 인지 본다.
-// if/for/while/switch 는 조건 ')' 다음을, do/else 는 키워드 다음을 본다.
 // while(...); 는 직전 '}' 가 do 블록을 닫으면 do-while 꼬리라 합법, 아니면 위반(빈본문 while).
 void sak::Check_ctrl_brace(Lines const &mask, int const row, std::vector<Violation> &out){
 	std::string const &line = mask[row];
-	int const len = static_cast<int>(line.size()), last = static_cast<int>(mask.size()) - 1;
-	int const max_row = row + 4 < last ? row + 4 : last;
+	int const max_row = std::min( row + 4, static_cast<int>(mask.size()) - 1 );
 
-	for(int i = 0; i < len;){
+	for( int i = 0, len = static_cast<int>(line.size()); i < len; ){
 		if( !Word_starts_at(line, i) ){
 			++i;
 
@@ -278,35 +203,9 @@ void sak::Check_ctrl_brace(Lines const &mask, int const row, std::vector<Violati
 		}
 
 		std::string const word = Word_at(line, i);
-		int const e = i + static_cast<int>(word.size());
+		int br = row, bc = i + static_cast<int>(word.size());
 
-		auto const  
-			[br, bc, body_found]
-			= [row, e, &mask, max_row, &word](bool const has_cond){
-				struct{ int _0, _1; bool _2; } res{ row, e, false };
-				auto &[br, bc, body_found] = res;
-
-				if(has_cond){
-					if(
-						int pr = row, pc = e;
-						Next_code(mask, max_row, pr, pc) && mask[pr][pc] == '('
-					){
-						if( Match_paren(mask, max_row, pr, pc) ){
-							br = pr;
-							bc = pc + 1;
-							body_found = Next_code(mask, max_row, br, bc);
-						}
-					}
-				}
-				else if(word == "do" || word == "else"){
-					body_found = Next_code(mask, max_row, br, bc);
-				}
-
-				return res;
-			}(word == "if" || word == "for" || word == "while" || word == "switch")
-		;
-
-		if(body_found){
+		if( Ctrl_body(mask, max_row, word, br, bc) ){
 			char const body = mask[br][bc];
 
 			bool const  
@@ -321,7 +220,7 @@ void sak::Check_ctrl_brace(Lines const &mask, int const row, std::vector<Violati
 			}
 		}
 
-		i = e;
+		i += static_cast<int>(word.size());
 	}
 }
 
@@ -337,36 +236,29 @@ void sak::Check_ctrl_brace(Lines const &mask, int const row, std::vector<Violati
 void sak::Check_word_paren_space(
 	std::string const &mask, int const row, std::vector<Violation> &out
 ){
-	auto const is_open = [](char const ch)->bool{ return ch == '(' || ch == '[' || ch == '{'; };
-	auto const is_close = [](char const ch)->bool{ return ch == ')' || ch == ']' || ch == '}'; };
-
 	int const n = static_cast<int>(mask.size());
-	int p = 0;
 
-	while( p < n && (mask[p] == '\t' || mask[p] == ' ') ){
-		++p;
-	}
+	auto const is_open_f = [](char const ch)->bool{ return ch == '(' || ch == '[' || ch == '{'; };
+	auto const is_close_f = [](char const ch)->bool{ return ch == ')' || ch == ']' || ch == '}'; };
 
-	while(p < n){
-		char const c = mask[p];
+	auto const  
+		skip_f
+		= [&mask](int const from, char const *set)->int{
+			return static_cast<int>(  std::min( mask.find_first_not_of(set, from), mask.size() )  );
+		}
+	;
 
-		if( is_word_char(c) ){
+	for( int p = skip_f(0, " \t"); p < n; ){
+		if( is_word_char(mask[p]) ){
 			int const  
 				e
-				= [n, &mask](int res){
-					for( ; res < n && is_word_char(mask[res]); ++res ){}
-
-					return res;
-				}(p),
-				q
-				= [n, &mask](int res){
-					for(; res < n && mask[res] == ' '; ++res){}
-
-					return res;
-				}(e)
+				= static_cast<int>(
+					std::find_if_not(mask.cbegin() + p, mask.cend(), is_word_char) - mask.cbegin()
+				),
+				q = skip_f(e, " ")
 			;
 
-			if( q > e && q < n && is_open(mask[q]) ){
+			if( q > e && q < n && is_open_f(mask[q]) ){
 				Push_fix(
 					out, { row, e, "8.4", "space between word and opening bracket" },
 					Fix_kind::gap_right, e, 0
@@ -385,7 +277,7 @@ void sak::Check_word_paren_space(
 			continue;
 		}
 
-		if( is_close(c) ){
+		if( is_close_f(mask[p]) ){
 			if( p + 1 < n && is_word_char(mask[p + 1]) ){
 				Push_fix(
 					out, { row, p + 1, "8.4", "missing space between closing bracket and word" },
@@ -393,16 +285,7 @@ void sak::Check_word_paren_space(
 				);
 			}
 
-			int const  
-				q
-				= [n, &mask](int res){
-					for(; res < n && mask[res] == ' '; ++res){}
-
-					return res;
-				}(p + 1)
-			;
-
-			if( q > p + 1 && q < n && is_open(mask[q]) ){
+			if( int const q = skip_f(p + 1, " "); q > p + 1 && q < n && is_open_f(mask[q]) ){
 				Push_fix(
 					out, { row, p + 1, "8.4", "no space between closing and opening bracket" },
 					Fix_kind::gap_right, p + 1, 0
@@ -418,283 +301,127 @@ void sak::Check_word_paren_space(
 // 닫는 `}` 와 가상연산자 `▽` 로 이어진다. 본체가 다중행이면 `▽` 가 개행하므로 이 토큰은 `}` 의
 // 다음 행 머리에 와야 하고(같은 행 응집=위반), 본체가 단일행이면 `▽` 가 개행하지 않으므로 `}` 와
 // 한 행에 응집해야 한다(다음 행 분리=위반). 판정은 그 `}` 의 짝 `{` 이 다른 행인지(다중행 본체)로만
-// 한다 — 짝을 못 찾거나 앞이 `}` 가 아니면 보수적으로 침묵한다(매크로·불완전).
+// 한다 — 짝을 못 찾거나 앞이 `}` 가 아니면 보수적으로 침묵한다(매크로·불완전). 행머리 이어감인데
+// 행머리에 주석·리터럴 꼬리(@)가 끼면 §2 인접이라 역시 침묵한다.
 void sak::Check_continuation_cohesion(
 	Lines const &mask, int const row, std::vector<Violation> &out
 ){
 	std::string const &m = mask[row];
-	int const n = static_cast<int>(m.size());
 
-	for(int c = 0; c < n; ++c){
+	for( int c = 0, n = static_cast<int>(m.size()); c < n; ++c ){
 		if( !Word_starts_at(m, c) ){
 			continue;
 		}
 
 		std::string const w = Word_at(m, c);
-		bool is_clause = w == "else" || w == "catch";
-
-		if( w == "while" && Is_do_tail(mask, row, c) ){
-			is_clause = true;
-		}
-
-		if(!is_clause){
-			continue;
-		}
-
 		int pr = row, pc = c - 1;
 
-		if( !Prev_significant(mask, pr, pc) || mask[pr][pc] != '}' ){
+		bool const  
+			clause
+			= w == "else" || w == "catch" || ( w == "while" && Is_do_tail(mask, row, c) )
+		;
+
+		if( !clause || !Prev_significant(mask, pr, pc) || mask[pr][pc] != '}' ){
 			continue;
 		}
 
 		bool const glued = pr == row;
-
-		// 행머리 이어감인데 행머리에 주석·리터럴 꼬리(@)가 끼면 §2 인접 — 보수적 침묵.
-		if(!glued){
-			bool at_head = true;
-
-			for(int i = 0; i < c; ++i){
-				if(m[i] != ' ' && m[i] != '\t'){
-					at_head = false;
-
-					break;
-				}
-			}
-
-			if(!at_head){
-				continue;
-			}
-		}
-
 		int br = pr, bc = pc;
 
-		if( !Match_brace_back(mask, br, bc) ){
+		if(
+			(  !glued && static_cast<int>( m.find_first_not_of(" \t") ) != c  )
+			|| !Match_brace_back(mask, br, bc)
+		){
 			continue;
 		}
 
-		bool const multiline_body = br != pr;
-
-		if(glued && multiline_body){
+		if( glued == (br != pr) ){
 			out.push_back(
-				{ row, c, "4.3", "'" + w + "' after a multi-line body: move it to the next line" }
-			);
-		}
-		else if(!glued && !multiline_body){
-			out.push_back(
-				{ row, c, "4.3", "'" + w + "' after a single-line body: cohere it on the '}' line" }
+				{
+					row, c, "4.3",
+					"'" + w
+					+ (
+						glued
+						? "' after a multi-line body: move it to the next line"
+						: "' after a single-line body: cohere it on the '}' line"
+					)
+				}
 			);
 		}
 	}
 }
 
 // @마스크 한 행을 토큰열로 변환. 더 긴 모양 우선 매칭, 의심 자리는 모두 skip.
+// CUDA <<< >>> 와 [[ ]] 는 한 덩이 괄호로 본다(§5). `::` 는 범위해결(양방향)과 전역(단방향)
+// 분리가 의미적이라, && << >> 는 분류 모호(우값참조·템플릿 닫힘·스트림 vs 시프트)라,
+// * & + - < > : ! ~ 등 분류 의존 1문자 토큰은 문맥이 필요해 모두 skip.
 auto sak::Tokenize_8_3(std::string const &mask)->std::vector<Tok_8_3>{
+	struct Shape{
+		std::string_view text;
+		Tk_cls cls;
+	};
+
+	static Shape constexpr  
+		Shapes[]
+		= {
+			{ "<<<", Tk_cls::open_b }, { ">>>", Tk_cls::close_b },
+			{ "[[", Tk_cls::open_b }, { "]]", Tk_cls::close_b },
+			{ "(", Tk_cls::open_b }, { "[", Tk_cls::open_b }, { "{", Tk_cls::open_b },
+			{ ")", Tk_cls::close_b }, { "]", Tk_cls::close_b }, { "}", Tk_cls::close_b },
+			{ "->*", Tk_cls::bin_ns }, { "<=>", Tk_cls::bin_s },
+			{ "<<=", Tk_cls::bin_s }, { ">>=", Tk_cls::bin_s }, { "...", Tk_cls::skip },
+			{ "::", Tk_cls::skip },
+			{ "==", Tk_cls::bin_s }, { "!=", Tk_cls::bin_s }, { "<=", Tk_cls::bin_s },
+			{ ">=", Tk_cls::bin_s }, { "||", Tk_cls::bin_s },
+			{ "++", Tk_cls::inc_dec }, { "--", Tk_cls::inc_dec },
+			{ "+=", Tk_cls::bin_s }, { "-=", Tk_cls::bin_s }, { "*=", Tk_cls::bin_s },
+			{ "/=", Tk_cls::bin_s }, { "%=", Tk_cls::bin_s }, { "&=", Tk_cls::bin_s },
+			{ "^=", Tk_cls::bin_s }, { "|=", Tk_cls::bin_s },
+			{ "->", Tk_cls::bin_ns }, { ".*", Tk_cls::bin_ns },
+			{ "&&", Tk_cls::skip }, { "<<", Tk_cls::skip }, { ">>", Tk_cls::skip },
+			{ ";", Tk_cls::sep }, { ",", Tk_cls::sep }, { ".", Tk_cls::bin_ns },
+			{ "?", Tk_cls::bin_s }, { "=", Tk_cls::bin_s }, { "/", Tk_cls::bin_s },
+			{ "%", Tk_cls::bin_s }, { "|", Tk_cls::bin_s }, { "^", Tk_cls::bin_s }
+		}
+	;
+
 	std::vector<Tok_8_3> out;
-	int const n = static_cast<int>(mask.size());
-	int i = 0;
 
-	while(i < n){
-		char const c = mask[i];
-
-		if(c == ' ' || c == '\t' || c == '@'){
+	for( int i = 0, n = static_cast<int>(mask.size()); i < n; ){
+		if(mask[i] == ' ' || mask[i] == '\t' || mask[i] == '@'){
 			++i;
 
 			continue;
 		}
 
-		if( is_word_char(c) ){
-			int const s = i;
+		Tok_8_3 const  
+			t
+			= [&mask, i]()->Tok_8_3{
+				if( is_word_char(mask[i]) ){
+					auto const end = std::find_if_not(mask.cbegin() + i, mask.cend(), is_word_char);
 
-			while( i < n && is_word_char(mask[i]) ){
-				++i;
-			}
+					return{ i, static_cast<int>(end - mask.cbegin()) - i, Tk_cls::word };
+				}
 
-			out.push_back({ s, i - s, Tk_cls::word });
+				auto const  
+					s
+					= std::find_if(
+						std::begin(Shapes), std::end(Shapes),
+						[&mask, i](Shape const &x)->bool{
+							return mask.compare(i, x.text.size(), x.text) == 0;
+						}
+					)
+				;
 
-			continue;
-		}
+				return
+					s == std::end(Shapes) ? Tok_8_3{ i, 1, Tk_cls::skip }
+					: Tok_8_3{ i, static_cast<int>(s->text.size()), s->cls }
+				;
+			}()
+		;
 
-		// CUDA <<< >>> 는 한 덩이 괄호로 본다(§5). 토큰화 단계에서 통째 잡아 skip.
-		if(c == '<' && i + 2 < n && mask[i + 1] == '<' && mask[i + 2] == '<'){
-			out.push_back({ i, 3, Tk_cls::open_b });
-			i += 3;
-
-			continue;
-		}
-
-		if(c == '>' && i + 2 < n && mask[i + 1] == '>' && mask[i + 2] == '>'){
-			out.push_back({ i, 3, Tk_cls::close_b });
-			i += 3;
-
-			continue;
-		}
-
-		// [[ ]] 속성괄호도 한 덩이로.
-		if(c == '[' && i + 1 < n && mask[i + 1] == '['){
-			out.push_back({ i, 2, Tk_cls::open_b });
-			i += 2;
-
-			continue;
-		}
-
-		if(c == ']' && i + 1 < n && mask[i + 1] == ']'){
-			out.push_back({ i, 2, Tk_cls::close_b });
-			i += 2;
-
-			continue;
-		}
-
-		if(c == '(' || c == '[' || c == '{'){
-			out.push_back({ i, 1, Tk_cls::open_b });
-			++i;
-
-			continue;
-		}
-
-		if(c == ')' || c == ']' || c == '}'){
-			out.push_back({ i, 1, Tk_cls::close_b });
-			++i;
-
-			continue;
-		}
-
-		// 3-char 기호형 (긴 모양 우선)
-		if(i + 2 < n){
-			char const c2 = mask[i + 1], c3 = mask[i + 2];
-
-			if(c == '-' && c2 == '>' && c3 == '*'){
-				out.push_back({ i, 3, Tk_cls::bin_ns });
-				i += 3;
-
-				continue;
-			}
-
-			if(c == '<' && c2 == '=' && c3 == '>'){
-				out.push_back({ i, 3, Tk_cls::bin_s });
-				i += 3;
-
-				continue;
-			}
-
-			if( (c == '<' || c == '>') && c2 == c && c3 == '=' ){
-				out.push_back({ i, 3, Tk_cls::bin_s });
-				i += 3;
-
-				continue;
-			}
-
-			if(c == '.' && c2 == '.' && c3 == '.'){
-				out.push_back({ i, 3, Tk_cls::skip });
-				i += 3;
-
-				continue;
-			}
-		}
-
-		// 2-char 기호형
-		if(i + 1 < n){
-			char const c2 = mask[i + 1];
-
-			// :: 는 범위해결(양방향)과 전역(단방향) 분리가 의미적이라 skip.
-			if(c == ':' && c2 == ':'){
-				out.push_back({ i, 2, Tk_cls::skip });
-				i += 2;
-
-				continue;
-			}
-
-			if( (c == '=' || c == '!' || c == '<' || c == '>') && c2 == '=' ){
-				out.push_back({ i, 2, Tk_cls::bin_s });
-				i += 2;
-
-				continue;
-			}
-
-			if(c == '|' && c2 == '|'){
-				out.push_back({ i, 2, Tk_cls::bin_s });
-				i += 2;
-
-				continue;
-			}
-
-			if( (c == '+' && c2 == '+') || (c == '-' && c2 == '-') ){
-				out.push_back({ i, 2, Tk_cls::inc_dec });
-				i += 2;
-
-				continue;
-			}
-
-			if(
-				c2 == '='
-				&& (
-					c == '+' || c == '-' || c == '*' || c == '/' || c == '%'
-					|| c == '&' || c == '^' || c == '|'
-				)
-			){
-				out.push_back({ i, 2, Tk_cls::bin_s });
-				i += 2;
-
-				continue;
-			}
-
-			if(c == '-' && c2 == '>'){
-				out.push_back({ i, 2, Tk_cls::bin_ns });
-				i += 2;
-
-				continue;
-			}
-
-			if(c == '.' && c2 == '*'){
-				out.push_back({ i, 2, Tk_cls::bin_ns });
-				i += 2;
-
-				continue;
-			}
-
-			// && << >> 는 분류 모호(우값참조·템플릿 닫힘·스트림 vs 시프트)라 skip.
-			if(
-				(c == '&' && c2 == '&')
-				|| (c == '<' && c2 == '<')
-				|| (c == '>' && c2 == '>')
-			){
-				out.push_back({ i, 2, Tk_cls::skip });
-				i += 2;
-
-				continue;
-			}
-		}
-
-		// 1-char 기호형
-		switch(c){
-		case ';':
-		case ',':
-			out.push_back({ i, 1, Tk_cls::sep });
-
-			break;
-
-		case '.':
-			out.push_back({ i, 1, Tk_cls::bin_ns });
-
-			break;
-
-		case '?':
-		case '=':
-		case '/':
-		case '%':
-		case '|':
-		case '^':
-			out.push_back({ i, 1, Tk_cls::bin_s });
-
-			break;
-
-		default:
-			// * & + - < > : ! ~ 등 분류 의존 토큰은 모두 skip.
-			out.push_back({ i, 1, Tk_cls::skip });
-
-			break;
-		}
-
-		++i;
+		out.push_back(t);
+		i += t.len;
 	}
 
 	return out;
@@ -709,57 +436,32 @@ auto sak::Tokenize_8_3(std::string const &mask)->std::vector<Tok_8_3>{
 //                          기호형이면 그 쪽 검사 제외(연쇄·단항 영역 양보).
 //   inc_dec ++ --    — 한 쪽은 0(피연산자 부착). 양쪽 모두 공백 > 0 이면 위반.
 // 괄호 경계 투명성(§5.3): 단일행 괄호 안 첫·마지막 토큰은 감싸는 괄호를 인접 토큰으로 보지 않음.
+// `operator =`·`operator ==`·`operator,` 등 `operator` 키워드 뒤 첫 기호형은 오버로드 함수명의
+// 일부이므로 §8.4 검사 영역 밖이다.
 void sak::Check_token_space(
 	std::string const &mask, int const row, std::vector<Violation> &out
 ){
-	auto const toks = Tokenize_8_3(mask);
-	int const n = static_cast<int>(toks.size()), mask_n = static_cast<int>(mask.size());
-
-	if(n < 2){
-		return;
-	}
+	std::vector<Tok_8_3> const toks = Tokenize_8_3(mask);
+	int const n = static_cast<int>(toks.size());
 
 	auto const  
-		gap_before
+		gap_before_f
 		= [&mask, &toks](int const i)->int{
-			int g = 0;
+			int const col = toks[i].col;
 
-			while(toks[i].col - 1 - g >= 0 && mask[ toks[i].col - 1 - g ] == ' '){
-				++g;
-			}
-
-			return g;
+			return
+				col - 1
+				- static_cast<int>( std::string_view(mask).substr(0, col).find_last_not_of(' ') )
+			;
 		}
 	;
 
 	auto const  
-		gap_after
-		= [&mask, &toks, mask_n](int const i)->int{
-			int const e = toks[i].col + toks[i].len;
-			int g = 0;
+		gap_after_f
+		= [&mask, &toks](int const i)->int{
+			std::string_view const tail = std::string_view(mask).substr(toks[i].col + toks[i].len);
 
-			while(e + g < mask_n && mask[e + g] == ' '){
-				++g;
-			}
-
-			return g;
-		}
-	;
-
-	auto const  
-		word_eq
-		= [&mask, &toks](int const i, char const *kw)->bool{
-			if(toks[i].cls != Tk_cls::word){
-				return false;
-			}
-
-			int j = 0;
-
-			while(kw[j] != '\0' && j < toks[i].len && mask[ toks[i].col + j ] == kw[j]){
-				++j;
-			}
-
-			return kw[j] == '\0' && j == toks[i].len;
+			return static_cast<int>(  std::min( tail.find_first_not_of(' '), tail.size() )  );
 		}
 	;
 
@@ -767,18 +469,15 @@ void sak::Check_token_space(
 		Tok_8_3 const &t = toks[i];
 		bool const has_l = i > 0, has_r = i + 1 < n;
 
+		if( has_l && Token_text(mask, toks[i - 1]) == "operator" ){
+			continue;
+		}
+
 		Tk_cls const  
 			left_cls = has_l ? toks[i - 1].cls : Tk_cls::skip,
 			right_cls = has_r ? toks[i + 1].cls : Tk_cls::skip
 		;
 
-		// `operator =`·`operator ==`·`operator,` 등: `operator` 키워드 뒤 첫 기호형은
-		// 오버로드 함수명의 일부이므로 §8.4 검사 영역 밖이다.
-		if( has_l && word_eq(i - 1, "operator") ){
-			continue;
-		}
-
-		// 투명성: 좌측 open_b·우측 close_b 는 인접 토큰으로 보지 않는다.
 		bool const  
 			eff_l = has_l && left_cls != Tk_cls::open_b,
 			eff_r = has_r && right_cls != Tk_cls::close_b,
@@ -794,26 +493,25 @@ void sak::Check_token_space(
 				// `,` 끼리·`,`+`;` 혼합은 일반 SEP 룰을 그대로 따른다.
 				bool const  
 					semi_chain
-					= t.len == 1 && mask[t.col] == ';'
-					&& has_l && toks[i - 1].cls == Tk_cls::sep
-					&& toks[i - 1].len == 1 && mask[ toks[i - 1].col ] == ';'
+					= mask[t.col] == ';' && left_cls == Tk_cls::sep
+					&& mask[ toks[i - 1].col ] == ';'
 				;
 
-				if( eff_l && !semi_chain && gap_before(i) > 0 ){
+				if( eff_l && !semi_chain && gap_before_f(i) > 0 ){
 					Push_fix(
 						out, { row, t.col, "8.4", "no space before separator" },
 						Fix_kind::gap_left, t.col, 0
 					);
 				}
 
-				if( eff_l && semi_chain && gap_before(i) == 0 ){
+				if( eff_l && semi_chain && gap_before_f(i) == 0 ){
 					Push_fix(
 						out, { row, t.col, "8.4", "space required between consecutive ';'" },
 						Fix_kind::gap_left, t.col, 1
 					);
 				}
 
-				if( eff_r && right_cls != Tk_cls::sep && gap_after(i) == 0 ){
+				if( eff_r && right_cls != Tk_cls::sep && gap_after_f(i) == 0 ){
 					Push_fix(
 						out, { row, t.col + t.len, "8.4", "space required after separator" },
 						Fix_kind::gap_right, t.col + t.len, 1
@@ -828,14 +526,14 @@ void sak::Check_token_space(
 				break;
 			}
 
-			if( eff_l && l_operand && gap_before(i) > 0 ){
+			if( eff_l && l_operand && gap_before_f(i) > 0 ){
 				Push_fix(
 					out, { row, t.col, "8.4", "no space before '.','->','.*','->*'" },
 					Fix_kind::gap_left, t.col, 0
 				);
 			}
 
-			if( eff_r && r_operand && gap_after(i) > 0 ){
+			if( eff_r && r_operand && gap_after_f(i) > 0 ){
 				Push_fix(
 					out, { row, t.col + t.len, "8.4", "no space after '.','->','.*','->*'" },
 					Fix_kind::gap_right, t.col + t.len, 0
@@ -845,14 +543,14 @@ void sak::Check_token_space(
 			break;
 
 		case Tk_cls::bin_s:
-			if( eff_l && l_operand && gap_before(i) == 0 ){
+			if( eff_l && l_operand && gap_before_f(i) == 0 ){
 				Push_fix(
 					out, { row, t.col, "8.4", "space required before binary operator" },
 					Fix_kind::gap_left, t.col, 1
 				);
 			}
 
-			if( eff_r && r_operand && gap_after(i) == 0 ){
+			if( eff_r && r_operand && gap_after_f(i) == 0 ){
 				Push_fix(
 					out, { row, t.col + t.len, "8.4", "space required after binary operator" },
 					Fix_kind::gap_right, t.col + t.len, 1
@@ -862,7 +560,7 @@ void sak::Check_token_space(
 			break;
 
 		case Tk_cls::inc_dec:
-			if( eff_l && eff_r && gap_before(i) > 0 && gap_after(i) > 0 ){
+			if( eff_l && eff_r && gap_before_f(i) > 0 && gap_after_f(i) > 0 ){
 				out.push_back({ row, t.col, "8.4", "'++'/'--' must attach to operand" });
 			}
 
@@ -889,9 +587,7 @@ void sak::Check_banned(std::string const &mask, int const row, std::vector<Viola
 				( pos == 0 || !is_word_char(mask[pos - 1]) )
 				&& ( end >= mask.size() || !is_word_char(mask[end]) )
 			){
-				int const col = static_cast<int>(pos);
-
-				out.push_back({ row, col, "3", "banned keyword: " + kw });
+				out.push_back( { row, static_cast<int>(pos), "3", "banned keyword: " + kw } );
 			}
 		}
 	}
@@ -907,13 +603,7 @@ auto sak::is_basic_type(std::string const &w)->bool{
 		}
 	;
 
-	for(char const * const t : Types){
-		if(w == t){
-			return true;
-		}
-	}
-
-	return false;
+	return std::find( std::begin(Types), std::end(Types), w ) != std::end(Types);
 }
 
 // 토큰 t 의 @마스크상 텍스트.
@@ -930,24 +620,21 @@ auto sak::Token_text(std::string const &mask, Tok_8_3 const &t)->std::string{
 void sak::Check_keyword_position(
 	std::string const &mask, int const row, std::vector<Violation> &out
 ){
-	auto const toks = Tokenize_8_3(mask);
-	int const n = static_cast<int>(toks.size());
+	std::vector<Tok_8_3> const toks = Tokenize_8_3(mask);
 
-	for(int i = 0; i + 1 < n; ++i){
+	for( int i = 0, n = static_cast<int>(toks.size()); i + 1 < n; ++i ){
 		if(toks[i].cls != Tk_cls::word || toks[i + 1].cls != Tk_cls::word){
 			continue;
 		}
 
 		std::string const w0 = Token_text(mask, toks[i]), w1 = Token_text(mask, toks[i + 1]);
-		bool const qual0 = w0 == "const" || w0 == "volatile" || w0 == "constexpr";
-		bool const stor1 = w1 == "static" || w1 == "inline";
 
-		if( qual0 && is_basic_type(w1) ){
+		if( (w0 == "const" || w0 == "volatile" || w0 == "constexpr") && is_basic_type(w1) ){
 			out.push_back(
 				{ row, toks[i].col, "3", "const/volatile/constexpr must follow its type" }
 			);
 		}
-		else if( is_basic_type(w0) && stor1 ){
+		else if( is_basic_type(w0) && (w1 == "static" || w1 == "inline") ){
 			out.push_back({ row, toks[i + 1].col, "3", "static/inline must precede its type" });
 		}
 	}
@@ -960,30 +647,17 @@ void sak::Check_keyword_position(
 void sak::Check_unary_juxtaposition(
 	std::string const &mask, int const row, std::vector<Violation> &out
 ){
-	auto const toks = Tokenize_8_3(mask);
-	int const n = static_cast<int>(toks.size());
+	std::vector<Tok_8_3> const toks = Tokenize_8_3(mask);
 
-	for(int i = 1; i + 1 < n; ++i){
+	for( int i = 1, n = static_cast<int>(toks.size()); i + 1 < n; ++i ){
 		char const sign = mask[ toks[i].col ];
-
-		bool const  
-			same_unary_pair
-			= toks[i].len == 1 && toks[i + 1].len == 1
-			&& (sign == '-' || sign == '+') && mask[ toks[i + 1].col ] == sign
-		;
-
-		if(!same_unary_pair){
-			continue;
-		}
-
 		Tk_cls const left = toks[i - 1].cls;
 
-		bool const  
-			first_is_unary
-			= left == Tk_cls::open_b || left == Tk_cls::sep || left == Tk_cls::bin_s
-		;
-
-		if(first_is_unary){
+		if(
+			toks[i].len == 1 && toks[i + 1].len == 1
+			&& (sign == '-' || sign == '+') && mask[ toks[i + 1].col ] == sign
+			&& (left == Tk_cls::open_b || left == Tk_cls::sep || left == Tk_cls::bin_s)
+		){
 			out.push_back(
 				{ row, toks[i].col, "3", "unary operators need parentheses, not space" }
 			);
