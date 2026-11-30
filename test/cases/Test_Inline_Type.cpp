@@ -142,6 +142,64 @@ static auto Cbracket_shield_ok()->void{
 	H2U_ASSERT( sakt::matches(got, want) );
 }
 
+static auto Ternary_in_call_ok()->void{
+	Lines const  
+		snippet
+		= {
+			"void f(Writer &w, int const a){",
+			"\tw.put('{');",
+			"\tw.raw( a ? g(a) : 0 );",
+			"",
+			"\tif(a){",
+			"\t\tw.put('}');",
+			"\t}",
+			"}"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(L"ternary `) :` inside a call is not a ctor init-list - clean", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Ternary_in_subscript_ok()->void{
+	Lines const  
+		snippet
+		= {
+			"int f(int const *v, int const a){",
+			"\tint const x = v[a ? g(a) : 0];",
+			"",
+			"\tif(a){",
+			"\t\treturn x;",
+			"\t}",
+			"",
+			"\treturn 0;",
+			"}"
+		}
+	;
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_none();
+
+	sakt::render_case(L"ternary `) :` inside a subscript - clean", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
+static auto Ctor_init_glued_bad()->void{
+	Lines const snippet = { "Foo::Foo(int a) : _x(a)", ", _y(a){", "}" };
+
+	auto const got = sakt::run_sak(snippet);
+	auto const want = sakt::expect_two("5.5", 0, "5.5", 1);
+
+	sakt::render_case(L"multi-line ctor init-list glued to both ends - flagged", snippet, got);
+
+	H2U_ASSERT( sakt::matches(got, want) );
+}
+
 static auto Angle_decl_glued_bad()->void{
 	Lines const  
 		snippet
@@ -176,5 +234,8 @@ H2U_HOW2USE_TESTS(sakt::Test_, Inline_Type, /**/){
 	::Inline_list_bad,
 	::Inline_single_bad,
 	::Cbracket_shield_ok,
+	::Ternary_in_call_ok,
+	::Ternary_in_subscript_ok,
+	::Ctor_init_glued_bad,
 	::Angle_decl_glued_bad
 };
