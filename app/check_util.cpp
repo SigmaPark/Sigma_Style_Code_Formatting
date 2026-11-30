@@ -5,12 +5,17 @@
 
 #include "check_internal.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <numeric>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace sak{
+	static char constexpr Non_code[] = " \t@";
+
 	static auto is_wide(unsigned long const cp)->bool;
 }
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
@@ -35,65 +40,60 @@ auto sak::is_wide(unsigned long const cp)->bool{
 		}
 	;
 
-	for(Range const &r : Wide_ranges){
-		if(cp >= r.lo && cp <= r.hi){
-			return true;
-		}
-	}
-
-	return false;
+	return
+		std::any_of(
+			std::cbegin(Wide_ranges), std::cend(Wide_ranges),
+			[cp](Range const &r)->bool{ return cp >= r.lo && cp <= r.hi; }
+		)
+	;
 }
 
 // 행의 표시 폭 (§1.1): 탭=4, 전각=2, 그 외=1. UTF-8 을 코드포인트로 디코드해 잰다.
 auto sak::Display_width(std::string const &line)->std::size_t{
 	std::size_t const n = line.size();
-	std::size_t width = 0, i = 0;
+	std::size_t width = 0;
 
-	while(i < n){
+	for(std::size_t i = 0; i < n;){
 		unsigned char const lead = static_cast<unsigned char>(line[i]);
 
 		if(lead == '\t'){
 			width += 4;
-			i += 1;
+			++i;
 
 			continue;
 		}
 
-		std::size_t bytes = 1;
-		unsigned long cp = lead;
+		std::size_t const  
+			bytes = (lead >> 5) == 0x6 ? 2 : (lead >> 4) == 0xE ? 3 : (lead >> 3) == 0x1E ? 4 : 1
+		;
 
-		if( (lead >> 5) == 0x6 ){
-			bytes = 2;
-			cp = lead & 0x1F;
-		}
-		else if( (lead >> 4) == 0xE ){
-			bytes = 3;
-			cp = lead & 0x0F;
-		}
-		else if( (lead >> 3) == 0x1E ){
-			bytes = 4;
-			cp = lead & 0x07;
-		}
+		std::string_view const tail = std::string_view(line).substr(i + 1, bytes - 1);
 
-		bool valid = i + bytes <= n;
-
-		for(std::size_t k = 1; valid && k < bytes; ++k){
-			unsigned char const cont = static_cast<unsigned char>(line[i + k]);
-
-			if( (cont >> 6) != 0x2 ){
-				valid = false;
-			}
-			else{
-				cp = (cp << 6) | (cont & 0x3F);
-			}
-		}
+		bool const  
+			valid
+			= i + bytes <= n
+			&& std::all_of(
+				tail.cbegin(), tail.cend(),
+				[](char const c)->bool{ return static_cast<unsigned char>(c) >> 6 == 0x2; }
+			)
+		;
 
 		if(!valid){
-			width += 1;
-			i += 1;
+			++width;
+			++i;
 
 			continue;
 		}
+
+		unsigned long const  
+			cp
+			= std::accumulate(
+				tail.cbegin(), tail.cend(), bytes == 1 ? lead : lead & (0x7FUL >> bytes),
+				[](unsigned long const acc, char const c)->unsigned long{
+					return acc << 6 | ( static_cast<unsigned char>(c) & 0x3F );
+				}
+			)
+		;
 
 		width += is_wide(cp) ? 2 : 1;
 		i += bytes;
@@ -103,22 +103,14 @@ auto sak::Display_width(std::string const &line)->std::size_t{
 }
 
 auto sak::is_word_char(char const c)->bool{
-	unsigned char const u = static_cast<unsigned char>(c);
-
-	return std::isalnum(u) || c == '_';
+	return std::isalnum( static_cast<unsigned char>(c) ) || c == '_';
 }
 
 // §9.4 공행 판정 — 일반문자(개행·백문자·가상문자가 아닌 문자)가 없는 행.
 // 빈 행과 공백·탭만 있는 행이 모두 공행이다(v2.10). 그 백문자는 들여쓰기·§8 공백 규칙에
 // 참여하지 않으므로(§1.3·§8.3), 공행은 §9.4 만이 다룬다.
 auto sak::Is_blank_row(std::string const &line)->bool{
-	for(char const c : line){
-		if(c != ' ' && c != '\t'){
-			return false;
-		}
-	}
-
-	return true;
+	return line.find_first_not_of(" \t") == std::string::npos;
 }
 
 // 위반을 내면서 edit 모드용 수정 힌트(§8.3/§5.5 토대)를 함께 싣는다.
@@ -136,10 +128,13 @@ void sak::Push_fix(
 // (row,col)부터 공백·탭·@(주석/문자열)·개행을 건너뛴 다음 코드 문자를 찾는다(최대 max_row 행).
 auto sak::Next_code(Lines const &mask, int const max_row, int &row, int &col)->bool{
 	for(; row <= max_row; ++row, col = 0){
-		for( int const len = static_cast<int>(mask[row].size()); col < len; ++col ){
-			if(mask[row][col] != ' ' && mask[row][col] != '\t' && mask[row][col] != '@'){
-				return true;
-			}
+		if(
+			std::size_t const p = mask[row].find_first_not_of(Non_code, col);
+			p != std::string::npos
+		){
+			col = static_cast<int>(p);
+
+			return true;
 		}
 	}
 
@@ -153,10 +148,8 @@ auto sak::Match_paren(Lines const &mask, int const max_row, int &row, int &col)-
 			if(char const c = mask[row][col]; c == '('){
 				++depth;
 			}
-			else if(c == ')'){
-				if(--depth == 0){
-					return true;
-				}
+			else if(c == ')' && --depth == 0){
+				return true;
 			}
 		}
 	}
@@ -167,15 +160,18 @@ auto sak::Match_paren(Lines const &mask, int const max_row, int &row, int &col)-
 // (row,col) 직전의 의미 토큰 위치를 찾는다(공백·탭·@·개행 건너뜀). 찾으면 true.
 auto sak::Prev_significant(Lines const &mask, int &row, int &col)->bool{
 	while(row >= 0){
-		for(; col >= 0; --col){
-			if(mask[row][col] != ' ' && mask[row][col] != '\t' && mask[row][col] != '@'){
-				return true;
-			}
+		if(
+			std::size_t const  
+				p = col < 0 ? std::string::npos : mask[row].find_last_not_of(Non_code, col)
+			;
+			p != std::string::npos
+		){
+			col = static_cast<int>(p);
+
+			return true;
 		}
 
-		if(--row >= 0){
-			col = static_cast<int>(mask[row].size()) - 1;
-		}
+		col = --row >= 0 ? static_cast<int>(mask[row].size()) - 1 : -1;
 	}
 
 	return false;
@@ -183,24 +179,7 @@ auto sak::Prev_significant(Lines const &mask, int &row, int &col)->bool{
 
 // (row,col)의 '}' 에서 짝이 맞는 '{' 를 역방향으로 찾는다. 찾으면 true 와 '{' 위치를 채운다.
 auto sak::Match_brace_back(Lines const &mask, int &row, int &col)->bool{
-	for(int depth = 0; row >= 0;){
-		for(; col >= 0; --col){
-			if(char const ch = mask[row][col]; ch == '}'){
-				++depth;
-			}
-			else if(ch == '{'){
-				if(--depth == 0){
-					return true;
-				}
-			}
-		}
-
-		if(--row >= 0){
-			col = static_cast<int>(mask[row].size()) - 1;
-		}
-	}
-
-	return false;
+	return Match_bracket_back(mask, '{', '}', row, col);
 }
 
 // (row,col)의 닫는 괄호 문자(close)에서 짝이 맞는 여는 괄호 문자(open)를 역방향으로
@@ -213,10 +192,8 @@ auto sak::Match_bracket_back(
 			if(char const ch = mask[row][col]; ch == close){
 				++depth;
 			}
-			else if(ch == open){
-				if(--depth == 0){
-					return true;
-				}
+			else if(ch == open && --depth == 0){
+				return true;
 			}
 		}
 
@@ -230,51 +207,38 @@ auto sak::Match_bracket_back(
 
 // (line,col)을 마지막 글자로 삼는 식별자 런을 돌려준다(그 자리가 식별자가 아니면 빈 문자열).
 auto sak::Word_ending_at(std::string const &line, int const col)->std::string{
-	int s = col;
+	auto const end = line.cbegin() + col + 1;
 
-	while( s >= 0 && is_word_char(line[s]) ){
-		--s;
-	}
-
-	return line.substr(s + 1, col - s);
+	return
+		{
+			std::find_if_not( std::make_reverse_iterator(end), line.crend(), is_word_char ).base(),
+			end
+		}
+	;
 }
 
 // (row,col) 직전의 의미 토큰이 식별자면 그 식별자를, 아니면 빈 문자열을 돌려준다.
 auto sak::Word_before(Lines const &mask, int const row, int const col)->std::string{
 	int r = row, c = col - 1;
 
-	if( !Prev_significant(mask, r, c) ){
-		return "";
-	}
-
-	return Word_ending_at(mask[r], c);
+	return Prev_significant(mask, r, c) ? Word_ending_at(mask[r], c) : "";
 }
 
 // while(...); 가 do-while 꼬리인지: 직전 '}' 가 'do' 블록을 닫는지 역방향으로 확인.
 auto sak::Is_do_tail(Lines const &mask, int const row, int const col)->bool{
 	int r = row, c = col - 1;
 
-	if( !Prev_significant(mask, r, c) || mask[r][c] != '}' ){
-		return false;
-	}
-
-	if( !Match_brace_back(mask, r, c) ){
-		return false;
-	}
-
-	return Word_before(mask, r, c) == "do";
+	return
+		Prev_significant(mask, r, c) && mask[r][c] == '}'
+		&& Match_brace_back(mask, r, c) && Word_before(mask, r, c) == "do"
+	;
 }
 
 // (line,col)에서 시작하는 식별자 런을 돌려준다(식별자가 아니면 빈 문자열).
 auto sak::Word_at(std::string const &line, int const col)->std::string{
-	int const len = static_cast<int>(line.size());
-	int e = col;
+	auto const begin = line.cbegin() + col;
 
-	while( e < len && is_word_char(line[e]) ){
-		++e;
-	}
-
-	return line.substr(col, e - col);
+	return{ begin, std::find_if_not(begin, line.cend(), is_word_char) };
 }
 
 // (line,col) 이 식별자 런의 시작인지(왼쪽 경계가 단어문자가 아님).
@@ -284,25 +248,16 @@ auto sak::Word_starts_at(std::string const &line, int const i)->bool{
 
 // row 의 마지막 의미 토큰 열(@마스크). 없으면 -1.
 auto sak::Last_significant_col(std::string const &mask_row)->int{
-	int p = static_cast<int>(mask_row.size()) - 1;
+	std::size_t const p = mask_row.find_last_not_of(Non_code);
 
-	while( p >= 0 && (mask_row[p] == ' ' || mask_row[p] == '\t' || mask_row[p] == '@') ){
-		--p;
-	}
-
-	return p;
+	return p == std::string::npos ? -1 : static_cast<int>(p);
 }
 
 // row 의 첫 의미 토큰 열(@마스크). 없으면 -1.
 auto sak::First_significant_col(std::string const &mask_row)->int{
-	int const n = static_cast<int>(mask_row.size());
-	int p = 0;
+	std::size_t const p = mask_row.find_first_not_of(Non_code);
 
-	while( p < n && (mask_row[p] == ' ' || mask_row[p] == '\t' || mask_row[p] == '@') ){
-		++p;
-	}
-
-	return p < n ? p : -1;
+	return p == std::string::npos ? -1 : static_cast<int>(p);
 }
 
 // 순수 공행만 건너 다음 코드 행을 찾는다(공행 판정은 raw 행, 코드 판정은 마스크/컷마스크).
@@ -317,17 +272,11 @@ auto sak::Next_code_row_over_blanks(
 	crossed_blank = false;
 
 	for(int r = from + 1; r < rows; ++r){
-		if( Is_blank_row(lines[r]) ){
-			crossed_blank = true;
-
-			continue;
+		if( !Is_blank_row(lines[r]) ){
+			return Has_code(mask[r]) ? r : -1;
 		}
 
-		if( !Has_code(mask[r]) ){
-			return -1;
-		}
-
-		return r;
+		crossed_blank = true;
 	}
 
 	return -1;
@@ -336,32 +285,18 @@ auto sak::Next_code_row_over_blanks(
 // 행 머리에서 위치 p 가 여는 들여쓰기 단위의 문자 길이 — 탭은 1, 공백 4칸은 4(§8.2 등가),
 // 단위가 아니면 0. 이 하나로 §1.3 Check_indent 와 아래 Indent_depth 가 같은 눈을 공유한다.
 auto sak::Indent_unit_at(std::string const &line, int const p)->int{
-	int const n = static_cast<int>(line.size());
-
-	if(p < n && line[p] == '\t'){
-		return 1;
+	if( p >= static_cast<int>(line.size()) ){
+		return 0;
 	}
 
-	int run = 0;
-
-	while(p + run < n && run < 4 && line[p + run] == ' '){
-		++run;
-	}
-
-	return run == 4 ? 4 : 0;
+	return line[p] == '\t' ? 1 : line.compare(p, 4, "    ") == 0 ? 4 : 0;
 }
 
 // 들여쓰기 깊이 = 행 머리를 채우는 들여쓰기 단위(탭 하나 또는 공백 4칸)의 개수.
 auto sak::Indent_depth(std::string const &line)->int{
 	int p = 0, depth = 0;
 
-	while(true){
-		int const len = Indent_unit_at(line, p);
-
-		if(len == 0){
-			break;
-		}
-
+	while( int const len = Indent_unit_at(line, p) ){
 		++depth;
 		p += len;
 	}
@@ -371,173 +306,103 @@ auto sak::Indent_depth(std::string const &line)->int{
 
 // 마스크상 코드 토큰을 하나라도 포함하는 행인지(전처리기·주석·문자열 only 는 false).
 auto sak::Has_code(std::string const &mask_row)->bool{
-	for(char const c : mask_row){
-		if(c != ' ' && c != '\t' && c != '@'){
-			return true;
-		}
-	}
-
-	return false;
+	return First_significant_col(mask_row) >= 0;
 }
 
 // 마스크 행의 첫 코드 문자.
 auto sak::First_code_char(std::string const &mask_line)->char{
-	int const n = static_cast<int>(mask_line.size());
+	int const p = First_significant_col(mask_line);
 
-	for(int i = 0; i < n; ++i){
-		char const c = mask_line[i];
-
-		if(c != ' ' && c != '\t' && c != '@'){
-			return c;
-		}
-	}
-
-	return '\0';
+	return p < 0 ? '\0' : mask_line[p];
 }
 
 // 마스크 행의 마지막 코드 문자.
 auto sak::Last_code_char(std::string const &mask_line)->char{
-	for( int i = static_cast<int>(mask_line.size()) - 1; i >= 0; --i ){
-		char const c = mask_line[i];
+	int const p = Last_significant_col(mask_line);
 
-		if(c != ' ' && c != '\t' && c != '@'){
-			return c;
-		}
-	}
-
-	return '\0';
+	return p < 0 ? '\0' : mask_line[p];
 }
 
 // 마스크 행이 특정 키워드로 시작하는지(그 뒤가 단어경계).
 auto sak::Starts_with_keyword(std::string const &mask_line, char const *kw)->bool{
-	int const n = static_cast<int>(mask_line.size());
-	int i = 0;
+	int const  
+		n = static_cast<int>(mask_line.size()),
+		i = First_significant_col(mask_line),
+		kl = static_cast<int>( std::string_view(kw).size() ),
+		nxt = i + kl
+	;
 
-	while( i < n && (mask_line[i] == ' ' || mask_line[i] == '\t' || mask_line[i] == '@') ){
-		++i;
-	}
-
-	int const kl = static_cast<int>( std::string(kw).size() );
-
-	if(i + kl > n){
-		return false;
-	}
-
-	if( mask_line.compare(i, kl, kw) != 0 ){
-		return false;
-	}
-
-	int const nxt = i + kl;
-
-	return nxt >= n || !is_word_char(mask_line[nxt]);
+	return
+		i >= 0 && mask_line.compare(i, kl, kw) == 0
+		&& ( nxt >= n || !is_word_char(mask_line[nxt]) )
+	;
 }
 
 // 이항·삼항 연산자·구두점으로 시작하는 행 — 이전 표현식의 연장.
 auto sak::Starts_with_continuation_op(std::string const &mask_line)->bool{
-	char const c = First_code_char(mask_line);
-
 	return
-		c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%'
-		|| c == '&' || c == '|' || c == '^' || c == '<' || c == '>' || c == '!'
-		|| c == '~' || c == '?' || c == ':' || c == ',' || c == '.'
+		std::string_view("=+-*/%&|^<>!~?:,.").find( First_code_char(mask_line) )
+		!= std::string_view::npos
 	;
 }
 
 // 닫는 괄호 뒤 같은 행에 세미콜론 아닌 코드 토큰이 남아 있는지(표현식 종속의 증거).
 // `}(p),` `}.method()` `}` +쉼표 같은 자리는 문장 종결이 아니므로 아래쪽 공행 요구 유보.
 auto sak::Has_nonsemi_code_after(std::string const &mask_line, int const pos)->bool{
-	int const n = static_cast<int>(mask_line.size());
+	std::size_t const p = mask_line.find_first_not_of(Non_code, pos);
 
-	for(int i = pos; i < n; ++i){
-		char const c = mask_line[i];
-
-		if(c == ' ' || c == '\t' || c == '@'){
-			continue;
-		}
-
-		if(c == ';'){
-			return false;
-		}
-
-		return true;
-	}
-
-	return false;
+	return p != std::string::npos && mask_line[p] != ';';
 }
 
 // 닫는 괄호 뒤 같은 행의 꼬리가 문장 종결로만 이어지는지 — 다른 닫는 괄호가 나오면 그 짝의
 // 소관이고(중복 보고 방지), 마지막 코드 문자가 `;` 일 때만 참이다.
 auto sak::Stmt_ends_after(std::string const &mask_line, int const pos)->bool{
-	int const n = static_cast<int>(mask_line.size());
-	char last = 0;
+	int const last = Last_significant_col(mask_line);
 
-	for(int i = pos; i < n; ++i){
-		char const c = mask_line[i];
-
-		if(c == ' ' || c == '\t' || c == '@'){
-			continue;
-		}
-
-		if(c == ')' || c == ']' || c == '}'){
-			return false;
-		}
-
-		last = c;
-	}
-
-	return last == ';';
+	return
+		mask_line.find_first_of(")]}", pos) == std::string::npos
+		&& last >= pos && mask_line[last] == ';'
+	;
 }
 
 // 마스크 한 행에서 col 위치에 코드 토큰이 있는지(공백·탭·@가 아니면 코드).
 auto sak::Is_code_char(char const ch)->bool{
-	return ch != ' ' && ch != '\t' && ch != '@';
+	return std::string_view(Non_code).find(ch) == std::string_view::npos;
 }
 
 // 행 r 이 가상 중괄호의 라벨 행인가 — `case`/`default`, 또는 `:` 를 뒤에 둔 접근 지정자.
-// 라벨 행이면 그 첫 의미 열을 head_col 에 채우고 true. (§5.6 리듬·닫힘 판정에 공유.)
-auto sak::Label_row(Lines const &mask, int const r, int &head_col)->bool{
-	if( r < 0 || r >= static_cast<int>(mask.size()) || !Has_code(mask[r]) ){
+// (§5.6 리듬·닫힘 판정에 공유.)
+auto sak::Label_row(Lines const &mask, int const r)->bool{
+	if( r < 0 || r >= static_cast<int>(mask.size()) ){
 		return false;
 	}
 
 	std::string const &m = mask[r];
-	int first = 0;
-	int const m_n = static_cast<int>(m.size());
+	int const first = First_significant_col(m);
 
-	while( first < m_n && (m[first] == ' ' || m[first] == '\t' || m[first] == '@') ){
-		++first;
-	}
-
-	if(first >= m_n){
+	if(first < 0){
 		return false;
 	}
 
 	std::string const head = Word_at(m, first);
 
-	bool const is_case_or_default = head == "case" || head == "default";
-	bool const is_access = head == "public" || head == "private" || head == "protected";
-
-	if(!is_case_or_default && !is_access){
-		return false;
-	}
-
 	// 접근지시자는 `public`/`private`/`protected` 바로 뒤 (공백 skip) 가 `:` 여야 한다.
 	// 아니면 상속 리스트의 `public Base` 등 다른 문맥이라 §5.6 대상 아님.
-	if(is_access){
-		int p = first + static_cast<int>(head.size());
+	auto const  
+		colon_follows_f
+		= [&m, after = first + head.size()]()->bool{
+			std::size_t const p = m.find_first_not_of(Non_code, after);
 
-		while( p < m_n && (m[p] == ' ' || m[p] == '\t' || m[p] == '@') ){
-			++p;
+			return p != std::string::npos && m[p] == ':';
 		}
+	;
 
-		if(p >= m_n || m[p] != ':'){
-			return false;
-		}
-	}
+	bool const  
+		is_case_or_default = head == "case" || head == "default",
+		is_access = head == "public" || head == "private" || head == "protected"
+	;
 
-	head_col = first;
-
-	return true;
+	return is_case_or_default || (is_access && colon_follows_f());
 }
 
 // 행의 [col, col+len) 바이트를 뜬다.
@@ -547,13 +412,7 @@ auto sak::Slice(std::string const &line, int const col, int const len)->std::str
 
 // 행끝 잉여공백(§8.3)의 칸 수 — §5.5 2칸 마커 판정의 공용 토대. 탭은 §8.2 소관이라 세지 않는다.
 auto sak::Tail_spaces(std::string const &line)->int{
-	int t = static_cast<int>(line.size());
-
-	while(t > 0 && line[t - 1] == ' '){
-		--t;
-	}
-
-	return static_cast<int>(line.size()) - t;
+	return static_cast<int>(  line.size() - ( line.find_last_not_of(' ') + 1 )  );
 }
 
 // 그 행이 앞 문장의 연장으로 시작하는가 — 이항·삼항 연산자, 그리고 절을 잇는 `else`/`catch`
@@ -566,4 +425,3 @@ auto sak::Continues_statement(std::string const &mask_line, bool const with_whil
 		|| ( with_while && Starts_with_keyword(mask_line, "while") )
 	;
 }
-

@@ -5,6 +5,8 @@
 
 #include "check_internal.hpp"
 
+#include <algorithm>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -19,21 +21,16 @@ namespace sak{
 auto sak::Cut_tail_comment(Lines const &src, Seg_lines const &segs)->Lines{
 	Lines out = src;
 
-	int const  
-		rows = static_cast<int>(out.size()),
-		seg_rows = static_cast<int>(segs.size())
-	;
-
-	for(int r = 0; r < rows && r < seg_rows; ++r){
+	for( std::size_t r = 0, rows = std::min(out.size(), segs.size()); r < rows; ++r ){
 		if(segs[r].empty()){
 			continue;
 		}
 
-		Segment const &last = segs[r].back();
-		int const len = static_cast<int>(out[r].size());
-
-		if(last.kind == Seg_kind::comment && last.col <= len){
-			out[r] = out[r].substr( 0, static_cast<std::size_t>(last.col) );
+		if(
+			Segment const &last = segs[r].back();
+			last.kind == Seg_kind::comment && last.col <= static_cast<int>(out[r].size())
+		){
+			out[r].resize(last.col);
 		}
 	}
 
@@ -68,17 +65,30 @@ auto sak::check_lines(
 	Check_cbracket_blank_line(lines, mask, cut_mask, pairs, out);
 
 	// 표기 판정 — 꺾쇠 검사보다 먼저 돌린다. 꺾쇠의 정체는 이제 표기가 판정하기 때문이다.
-	std::vector<Adj_tok> toks = Tokenize_file(mask, segs);
-	Adjudicate_tokens(toks);
+	std::vector<Adj_tok> const toks = Adjudicated_tokens(mask, segs);
 
 	// 꺾쇠 짝은 세 출처를 합친다 — 레거시 키워드 앵커·닫힘 신호 앵커에, 표기 판정이 확정한
 	// 짝(나체 꺾쇠·괄호 속 중첩 꺾쇠까지)을 얹는다.
-	std::vector<Angle_pair> angles = Match_template_cast_angles(mask);
-	std::vector<Angle_pair> const closer_angles = Match_closer_anchored_angles(mask);
-	std::vector<Angle_pair> const adj_angles = Adjudicated_angles(toks);
-	angles.insert(angles.end(), closer_angles.begin(), closer_angles.end());
-	angles.insert(angles.end(), adj_angles.begin(), adj_angles.end());
-	Dedup_angles(angles);
+	std::vector<Angle_pair> const  
+		angles
+		= [&mask, &toks]()->std::vector<Angle_pair>{
+			std::vector<Angle_pair> a = Match_template_cast_angles(mask);
+
+			auto const  
+				append_f
+				= [&a](std::vector<Angle_pair> const &more){
+					a.insert(a.end(), more.cbegin(), more.cend());
+				}
+			;
+
+			append_f( Match_closer_anchored_angles(mask) );
+			append_f( Adjudicated_angles(toks) );
+
+			Dedup_angles(a);
+
+			return a;
+		}()
+	;
 
 	for(Angle_pair const &a : angles){
 		Check_multiline_angle(lines, mask, a, out);
@@ -108,33 +118,51 @@ auto sak::check_lines(
 
 	// 2패스 — 표기 판정에 기대는 검사. 1패스(문맥 불변)에서 이미 위반이 난 행은 배치를 믿을 수
 	// 없으므로 그 행에서는 침묵한다(연쇄 오염 차단).
-	std::vector<Violation> pass2;
-	Check_adjudicated_space(toks, pass2);
-	Check_break_form(toks, pass2);
-	Check_break_competition(mask, toks, pairs, angles, pass2);
-	Check_word_paren_vop(lines, mask, toks, pairs, angles, pass2);
-	Check_operator_blank_line(lines, mask, toks, pairs, pass2);
-	Check_unary_pair(toks, pass2);
-	Check_qualifier_prefix(toks, pass2);
-	Check_unmarked_wrap(lines, cut_lines, cut_mask, pass2);
-	Check_glued_declarator(cut_lines, toks, pairs, angles, pass2);
-	Check_string_splice_newline(mask, cut_lines, segs, toks, pairs, angles, pass2);
-	Check_brace_paren_newline(lines, mask, pass2);
-	Check_suspects(toks, pass2);
+	std::vector<Violation> const  
+		pass2
+		= [&]()->std::vector<Violation>{
+			std::vector<Violation> v;
 
-	std::vector<char> gated(rows, 0);
+			Check_adjudicated_space(toks, v);
+			Check_break_form(toks, v);
+			Check_break_competition(mask, toks, pairs, angles, v);
+			Check_word_paren_vop(lines, mask, toks, pairs, angles, v);
+			Check_operator_blank_line(lines, mask, toks, pairs, v);
+			Check_unary_pair(toks, v);
+			Check_qualifier_prefix(toks, v);
+			Check_unmarked_wrap(lines, cut_lines, cut_mask, v);
+			Check_glued_declarator(cut_lines, toks, pairs, angles, v);
+			Check_string_splice_newline(mask, cut_lines, segs, toks, pairs, angles, v);
+			Check_brace_paren_newline(lines, mask, v);
+			Check_suspects(toks, v);
 
-	for(Violation const &v : out){
-		if(v.row >= 0 && v.row < rows){
-			gated[v.row] = 1;
+			return v;
+		}()
+	;
+
+	auto const in_file_f = [rows](Violation const &v)->bool{ return v.row >= 0 && v.row < rows; };
+
+	std::vector<char> const  
+		gated
+		= [&out, &in_file_f, rows]()->std::vector<char>{
+			std::vector<char> g(rows, 0);
+
+			for(Violation const &v : out){
+				if( in_file_f(v) ){
+					g[v.row] = 1;
+				}
+			}
+
+			return g;
+		}()
+	;
+
+	std::copy_if(
+		pass2.cbegin(), pass2.cend(), std::back_inserter(out),
+		[&gated, &in_file_f](Violation const &v)->bool{
+			return in_file_f(v) && gated[v.row] == 0;
 		}
-	}
-
-	for(Violation const &v : pass2){
-		if(v.row >= 0 && v.row < rows && gated[v.row] == 0){
-			out.push_back(v);
-		}
-	}
+	);
 
 	// §9.4 — 파일은 개행으로 끝나야 한다(마지막 행은 공행). 개행이 아니라 비어 있지 않은 코드로
 	// 끝나면 위반. 개행을 만들 수 없으므로 edit 은 손대지 못한다([manual]).
@@ -148,4 +176,3 @@ auto sak::check_lines(
 
 	return out;
 }
-

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -18,11 +19,10 @@ namespace sak{
 	static auto Is_literal_seg(Seg_kind const kind)->bool;
 	static auto Is_keyword(std::string const &w)->bool;
 	static auto Is_unary_prefix(std::string const &t)->bool;
+	static auto Tokenize_file(Lines const &mask, Seg_lines const &segs)->std::vector<Adj_tok>;
+	static void Adjudicate_tokens(std::vector<Adj_tok> &toks);
 
-	static void Mark_suspects(
-		std::vector<Adj_tok> &toks, std::vector<int> const &el, std::vector<int> const &er,
-		std::vector<int> const &dep
-	);
+	static void Mark_suspects(std::vector<Adj_tok> &toks, std::vector<int> const &dep);
 
 	static auto Adj_name(Adj_cls const cls)->char const *;
 	static auto Prio_name(Prio const prio)->char const *;
@@ -70,34 +70,26 @@ auto sak::Prio_of_bidir(std::string const &text)->Prio{
 		}
 	;
 
-	for(Entry const &e : Table){
-		if(text == e.text){
-			return e.prio;
-		}
-	}
+	auto const  
+		it
+		= std::find_if(
+			std::cbegin(Table), std::cend(Table),
+			[&text](Entry const &e)->bool{ return text == e.text; }
+		)
+	;
 
-	return Prio::none;
+	return it == std::cend(Table) ? Prio::none : it->prio;
 }
 
 // 토큰의 §6.1 우선순위. 단방향·피연산·비기호형은 개행 대상이 아니라 우선순위가 없다.
 auto sak::Prio_of(std::string const &text, Adj_cls const cls)->Prio{
-	if(cls == Adj_cls::semi){
-		return Prio::semi;
-	}
-
-	if(cls == Adj_cls::comma){
-		return Prio::comma;
-	}
-
-	if(cls == Adj_cls::open_b || cls == Adj_cls::close_b){
-		return Prio::bracket;
-	}
-
-	if(cls == Adj_cls::bidir){
-		return Prio_of_bidir(text);
-	}
-
-	return Prio::none;
+	return
+		cls == Adj_cls::semi ? Prio::semi
+		: cls == Adj_cls::comma ? Prio::comma
+		: cls == Adj_cls::open_b || cls == Adj_cls::close_b ? Prio::bracket
+		: cls == Adj_cls::bidir ? Prio_of_bidir(text)
+		: Prio::none
+	;
 }
 
 // Tok_8_3 의 모양 분류를 §4 분류로 옮긴다. 모양만으로 갈리지 않는 글리프(skip)는 unresolved 로
@@ -130,17 +122,13 @@ auto sak::Lex_to_adj(Tk_cls const lex, std::string const &text)->Adj_cls{
 
 // 그 행이 전처리행(§2 제외 대상)인가.
 auto sak::Is_preproc_row(Seg_lines const &segs, int const row)->bool{
-	if( row >= static_cast<int>(segs.size()) ){
-		return false;
-	}
-
-	for(Segment const &s : segs[row]){
-		if(s.kind == Seg_kind::preproc){
-			return true;
-		}
-	}
-
-	return false;
+	return
+		row < static_cast<int>(segs.size())
+		&& std::any_of(
+			segs[row].cbegin(), segs[row].cend(),
+			[](Segment const &s)->bool{ return s.kind == Seg_kind::preproc; }
+		)
+	;
 }
 
 // 그 세그먼트가 피연산자로 서는 리터럴인가.
@@ -154,53 +142,40 @@ auto sak::Is_literal_seg(Seg_kind const kind)->bool{
 // 파일 전체를 표기 판정용 토큰열로 만든다(행 순서·열 순서). 전처리행은 통째로 뺀다.
 auto sak::Tokenize_file(Lines const &mask, Seg_lines const &segs)->std::vector<Adj_tok>{
 	std::vector<Adj_tok> out;
-	int const rows = static_cast<int>(mask.size());
 
-	for(int r = 0; r < rows; ++r){
+	for( int r = 0, rows = static_cast<int>(mask.size()); r < rows; ++r ){
 		if( Is_preproc_row(segs, r) ){
 			continue;
 		}
 
-		std::vector<Adj_tok> row_toks;
+		auto const row_begin = out.size();
 
 		for( Tok_8_3 const &t : Tokenize_8_3(mask[r]) ){
 			std::string const text = Slice(mask[r], t.col, t.len);
+			Adj_cls const cls = Lex_to_adj(t.cls, text);
 
-			row_toks.push_back(
-				{
-					r, t.col, t.len, text, t.cls,
-					Lex_to_adj(t.cls, text), Prio::none, false, -1, -1, -1, -1
-				}
+			out.push_back(
+				{ r, t.col, t.len, text, t.cls, cls, Prio_of(text, cls), false, -1, -1, -1, -1 }
 			);
 		}
 
 		if( r < static_cast<int>(segs.size()) ){
 			for(Segment const &s : segs[r]){
-				if( !Is_literal_seg(s.kind) ){
-					continue;
+				if( Is_literal_seg(s.kind) ){
+					out.push_back(
+						{
+							r, s.col, s.len, std::string(), Tk_cls::skip,
+							Adj_cls::lit, Prio::none, false, -1, -1, -1, -1
+						}
+					);
 				}
-
-				row_toks.push_back(
-					{
-						r, s.col, s.len, std::string(), Tk_cls::skip,
-						Adj_cls::lit, Prio::none, false, -1, -1, -1, -1
-					}
-				);
 			}
 		}
 
 		std::sort(
-			row_toks.begin(), row_toks.end(),
-			[](Adj_tok const &a, Adj_tok const &b)->bool{
-				return a.col < b.col;
-			}
+			out.begin() + row_begin, out.end(),
+			[](Adj_tok const &a, Adj_tok const &b)->bool{ return a.col < b.col; }
 		);
-
-		for(Adj_tok &t : row_toks){
-			t.prio = Prio_of(t.text, t.cls);
-		}
-
-		out.insert(out.end(), row_toks.begin(), row_toks.end());
 	}
 
 	return out;
@@ -225,13 +200,12 @@ auto sak::Is_keyword(std::string const &w)->bool{
 		}
 	;
 
-	for(char const * const kw : Words){
-		if(w == kw){
-			return true;
-		}
-	}
-
-	return false;
+	return
+		std::any_of(
+			std::cbegin(Words), std::cend(Words),
+			[&w](char const * const kw)->bool{ return w == kw; }
+		)
+	;
 }
 
 // 단항으로 표현식을 열 수 있는 기호형 토큰인가 — 피연산자 머리 판정에 쓴다.
@@ -247,40 +221,44 @@ auto sak::Is_unary_prefix(std::string const &t)->bool{
 //   (1)(2) 선언이 올 수 있는 자리의 `단어 * 단어` — 잘못 띄어 쓴 선언과 옳게 쓴 연산이 동형.
 //   (3) `단어 < 단어 > 단어` — 잘못 벌려 쓴 인스턴스화와 옳게 쓴 비교 연쇄가 동형.
 //   (4) 뒤에 떨어진 선언 대상이 오는 피연산 데코레이터 — 잘못 띄어 쓴 선언일 수 있다.
-void sak::Mark_suspects(
-	std::vector<Adj_tok> &toks, std::vector<int> const &el, std::vector<int> const &er,
-	std::vector<int> const &dep
-){
+void sak::Mark_suspects(std::vector<Adj_tok> &toks, std::vector<int> const &dep){
 	int const n = static_cast<int>(toks.size());
 
 	// 각 토큰을 감싸는 여는 괄호.
-	std::vector<int> encl(n, -1);
+	std::vector<int> const  
+		encl
+		= [&toks, n]()->std::vector<int>{
+			std::vector<int> e(n, -1), open;
 
-	{
-		std::vector<int> open;
+			for(int i = 0; i < n; ++i){
+				e[i] = open.empty() ? -1 : open.back();
 
-		for(int i = 0; i < n; ++i){
-			encl[i] = open.empty() ? -1 : open.back();
-
-			if(toks[i].cls == Adj_cls::open_b){
-				open.push_back(i);
+				if(toks[i].cls == Adj_cls::open_b){
+					open.push_back(i);
+				}
+				else if(toks[i].cls == Adj_cls::close_b && !open.empty()){
+					open.pop_back();
+				}
 			}
-			else if(toks[i].cls == Adj_cls::close_b && !open.empty()){
-				open.pop_back();
-			}
+
+			return e;
+		}()
+	;
+
+	auto const  
+		is_name_f
+		= [&toks](int const j)->bool{
+			return j >= 0 && toks[j].cls == Adj_cls::word && !Is_keyword(toks[j].text);
 		}
-	}
+	;
 
 	// 선언이 설 수 있는 괄호 — 이름(비키워드 단어) 뒤에 열린 `(`. 곧 함수의 매개변수 목록이며,
 	// 호출의 실인자 목록과 어휘로 구분되지 않는다(사각 2). `if(`·`while(` 처럼 키워드 뒤에 열린
 	// 괄호에는 선언이 설 수 없으므로 사각이 아니다.
 	auto const  
-		decl_paren
-		= [&toks](int const e)->bool{
-			return
-				e > 0 && toks[e].text == "(" && toks[e - 1].cls == Adj_cls::word
-				&& !Is_keyword(toks[e - 1].text)
-			;
+		decl_paren_f
+		= [&toks, &is_name_f](int const e)->bool{
+			return e > 0 && toks[e].text == "(" && is_name_f(e - 1);
 		}
 	;
 
@@ -288,23 +266,14 @@ void sak::Mark_suspects(
 		Adj_tok &t = toks[i];
 
 		bool const  
-			word_l
-			= el[i] >= 0 && toks[ el[i] ].cls == Adj_cls::word
-			&& !Is_keyword(toks[ el[i] ].text)
-		;
-
-		bool const  
-			word_r
-			= er[i] >= 0 && toks[ er[i] ].cls == Adj_cls::word
-			&& !Is_keyword(toks[ er[i] ].text)
+			word_l = is_name_f(t.el),
+			word_r = is_name_f(t.er),
+			is_deco = t.text == "*" || t.text == "&" || t.text == "&&"
 		;
 
 		// (1)(2) — 양방향으로 판정된 `* & &&` 인데, 그 자리가 선언이 시작될 수 있는 자리다.
-		if(
-			t.cls == Adj_cls::bidir && word_l && word_r
-			&& (t.text == "*" || t.text == "&" || t.text == "&&")
-		){
-			int const k = el[i] - 1;
+		if(t.cls == Adj_cls::bidir && word_l && word_r && is_deco){
+			int const k = t.el - 1;
 
 			// 문장 머리 — 블록이나 파일 스코프에서만 성립한다. `for(…;…;…)` 의 `;` 는 문장을
 			// 끝내는 것이 아니라 구분자이므로, 괄호 안이면 문장 머리가 아니다.
@@ -325,8 +294,8 @@ void sak::Mark_suspects(
 
 			bool const  
 				param_head
-				= (toks[k >= 0 ? k : 0].cls == Adj_cls::comma || toks[k >= 0 ? k : 0].text == "(")
-				&& k >= 0 && decl_paren(encl[i])
+				= k >= 0 && (toks[k].cls == Adj_cls::comma || toks[k].text == "(")
+				&& decl_paren_f(encl[i])
 			;
 
 			if(stmt_head || param_head){
@@ -335,21 +304,17 @@ void sak::Mark_suspects(
 		}
 
 		// (4) — 피연산 데코레이터 뒤에 공백을 두고 선언 대상처럼 보이는 이름이 온다.
-		if(
-			t.cls == Adj_cls::operand_like && word_r
-			&& (t.text == "*" || t.text == "&" || t.text == "&&")
-		){
+		if(t.cls == Adj_cls::operand_like && word_r && is_deco){
 			t.suspect = true;
 		}
 
 		// (3) — `단어 < 단어 > 단어` 꼴. 두 비교 연산자를 함께 지목한다.
 		if(t.cls == Adj_cls::bidir && t.text == "<" && word_l && word_r){
-			int const j = er[i] + 1;
+			int const j = t.er + 1;
 
 			if(
 				j + 1 < n && dep[j] == dep[i]
-				&& toks[j].cls == Adj_cls::bidir && toks[j].text == ">"
-				&& toks[j + 1].cls == Adj_cls::word && !Is_keyword(toks[j + 1].text)
+				&& toks[j].cls == Adj_cls::bidir && toks[j].text == ">" && is_name_f(j + 1)
 			){
 				t.suspect = true;
 				toks[j].suspect = true;
@@ -369,36 +334,31 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 
 	// gl/gr — 인접 공백 폭(행을 넘으면 개행이 공백을 대신하므로 1). 이웃이 없으면 -1.
 	// el/er — §5.3 괄호 경계 투명성을 적용한 유효 이웃(감싸는 괄호는 인접 토큰이 아니다).
-	std::vector<int> gl(n, -1), gr(n, -1), el(n, -1), er(n, -1), dep(n, 0);
-
-	for(int i = 0; i < n; ++i){
-		if(i > 0){
-			Adj_tok const &p = toks[i - 1];
-
-			gl[i] = p.row != toks[i].row ? 1 : toks[i].col - (p.col + p.len);
-			el[i] = p.cls == Adj_cls::open_b ? -1 : i - 1;
-		}
-
-		if(i + 1 < n){
-			Adj_tok const &q = toks[i + 1];
-
-			gr[i] = q.row != toks[i].row ? 1 : q.col - (toks[i].col + toks[i].len);
-			er[i] = q.cls == Adj_cls::close_b ? -1 : i + 1;
-		}
-	}
-
-	std::vector<char> tail(n, 0);
-
 	auto const  
-		is_tail
-		= [&tail](int const j)->bool{
-			return j >= 0 && tail[j] != 0;
+		gap_f
+		= [](Adj_tok const &l, Adj_tok const &r)->int{
+			return l.row != r.row ? 1 : r.col - (l.col + l.len);
 		}
 	;
 
+	for(int i = 0; i < n; ++i){
+		Adj_tok &t = toks[i];
+		bool const has_l = i > 0, has_r = i + 1 < n;
+
+		t.gl = has_l ? gap_f(toks[i - 1], t) : -1;
+		t.gr = has_r ? gap_f(t, toks[i + 1]) : -1;
+		t.el = has_l && toks[i - 1].cls != Adj_cls::open_b ? i - 1 : -1;
+		t.er = has_r && toks[i + 1].cls != Adj_cls::close_b ? i + 1 : -1;
+	}
+
+	std::vector<int> dep(n, 0);
+	std::vector<char> tail(n, 0);
+
+	auto const is_tail_f = [&tail](int const j)->bool{ return j >= 0 && tail[j] != 0; };
+
 	// 피연산자 머리 — 오른쪽에서 피연산자를 이루며 시작할 수 있는 것.
 	auto const  
-		is_head
+		is_head_f
 		= [&toks](int const j)->bool{
 			if(j < 0){
 				return false;
@@ -421,9 +381,9 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 	// 선언 대상도 역참조 피연산자도 숫자로 시작할 수 없다. 그래서 `f *2` 는 데코레이터로 읽히지
 	// 않고, 잘못 붙여 쓴 이항 연산으로서 판정을 물린다.
 	auto const  
-		is_attachable
-		= [&toks, &is_head](int const j)->bool{
-			if( !is_head(j) ){
+		is_attachable_f
+		= [&toks, &is_head_f](int const j)->bool{
+			if( !is_head_f(j) ){
 				return false;
 			}
 
@@ -449,7 +409,7 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 
 	// 짝을 잃은 여는 꺾쇠는 판정을 물린다 — 비교로 읽어도, 꺾쇠로 읽어도 어딘가 걸린다.
 	auto const  
-		flush
+		flush_f
 		= [&stack, &toks](int const keep)->void{
 			while(!stack.empty() && stack.back().depth >= keep){
 				toks[stack.back().idx].cls = Adj_cls::unresolved;
@@ -463,29 +423,23 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 
 		// 꺾쇠도 괄호다 — §5.3 경계 투명성이 그대로 적용된다. 여는 꺾쇠는 이미 판정됐고,
 		// 닫는 꺾쇠는 아직이므로 "열린 꺾쇠가 있는데 다음이 `>`" 로 미리 알아본다.
-		if(el[i] >= 0 && toks[ el[i] ].cls == Adj_cls::angle_open){
-			el[i] = -1;
+		if(t.el >= 0 && toks[t.el].cls == Adj_cls::angle_open){
+			t.el = -1;
 		}
 
-		if(
-			er[i] >= 0 && !stack.empty()
-			&& (toks[ er[i] ].text == ">" || toks[ er[i] ].text == ">>")
-		){
-			er[i] = -1;
+		if( t.er >= 0 && !stack.empty() && (toks[t.er].text == ">" || toks[t.er].text == ">>") ){
+			t.er = -1;
 		}
 
 		bool const  
-			att_l = el[i] >= 0 && gl[i] == 0,
-			att_r = er[i] >= 0 && gr[i] == 0,
-			spc_l = el[i] >= 0 && gl[i] > 0,
-			spc_r = er[i] >= 0 && gr[i] > 0
+			att_l = t.el >= 0 && t.gl == 0,
+			att_r = t.er >= 0 && t.gr == 0,
+			spc_l = t.el >= 0 && t.gl > 0,
+			spc_r = t.er >= 0 && t.gr > 0
 		;
 
 		// §4.1 — operator 이름 안의 기호는 이름의 일부다. 판정 대상이 아니다.
-		if(
-			el[i] >= 0 && toks[ el[i] ].cls == Adj_cls::word
-			&& toks[ el[i] ].text == "operator"
-		){
+		if(t.el >= 0 && toks[t.el].cls == Adj_cls::word && toks[t.el].text == "operator"){
 			t.cls = Adj_cls::word;
 		}
 		else if(t.cls == Adj_cls::unresolved && t.text == "'"){
@@ -506,32 +460,30 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 			else if(x == "::"){
 				// 범위해결 `::` 는 양쪽에 붙는다(§8.4). 왼쪽이 떨어져 있으면 왼쪽 피연산자가
 				// 없다는 뜻이니 전역 범위 `::` 다 — 앞 행을 닫은 `}` 를 꼬리로 오인하지 않는다.
-				t.cls
-				= att_l && is_tail(el[i]) ? Adj_cls::bidir : Adj_cls::unidir;
+				t.cls = att_l && is_tail_f(t.el) ? Adj_cls::bidir : Adj_cls::unidir;
 			}
 			else if(x == "+" || x == "-"){
-				t.cls = is_tail(el[i]) ? Adj_cls::bidir : Adj_cls::unidir;
+				t.cls = is_tail_f(t.el) ? Adj_cls::bidir : Adj_cls::unidir;
 			}
 			else if(x == "*" || x == "&" || x == "&&"){
-				bool const mem_ptr = x == "*" && att_l && toks[ el[i] ].text == "::";
+				bool const mem_ptr = x == "*" && att_l && toks[t.el].text == "::";
 
 				// 데코레이터끼리 엮이면(중첩) 서로 붙는다(§8.4).
-				bool const chain_l = att_l && toks[ el[i] ].cls == Adj_cls::unidir;
+				bool const chain_l = att_l && toks[t.el].cls == Adj_cls::unidir;
 
 				if(mem_ptr || chain_l){
 					t.cls
-					= att_r && is_attachable(er[i]) ? Adj_cls::unidir
-					: Adj_cls::operand_like;
+					= att_r && is_attachable_f(t.er) ? Adj_cls::unidir : Adj_cls::operand_like;
 				}
 				else if(att_l){
 					// 왼쪽에 붙었다 — 양방향(양쪽 공백)도, 단방향(반대쪽 공백)도, 피연산
 					// (비기호형과 공백)도 될 수 없다. 어느 분류의 합법 표기와도 맞지 않는다.
 					t.cls = Adj_cls::unresolved;
 				}
-				else if( att_r && is_attachable(er[i]) ){
+				else if( att_r && is_attachable_f(t.er) ){
 					t.cls = Adj_cls::unidir;
 				}
-				else if( spc_l && spc_r && is_tail(el[i]) && is_head(er[i]) ){
+				else if( spc_l && spc_r && is_tail_f(t.el) && is_head_f(t.er) ){
 					t.cls = Adj_cls::bidir;
 				}
 				else{
@@ -540,7 +492,7 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 				}
 			}
 			else if(x == "<"){
-				if(att_l && toks[ el[i] ].cls == Adj_cls::word){
+				if(att_l && toks[t.el].cls == Adj_cls::word){
 					t.cls = Adj_cls::angle_open;
 					stack.push_back({ i, depth });
 				}
@@ -570,36 +522,36 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 				}
 			}
 		}
-		else if(t.cls == Adj_cls::comma && er[i] < 0){
+		else if(t.cls == Adj_cls::comma && t.er < 0){
 			t.cls = Adj_cls::unidir; // 트레일링 콤마 — 뒤가 닫는 괄호다
 		}
 
 		// 괄호 안에 홀로 선 기호형 토큰은 이웃이 없다(§5.3) — 연산자일 수 없으니 피연산이다.
 		// 람다 캡처 기본값 `[=]` `[&]` 가 이 자리다(§4 표).
-		if(el[i] < 0 && er[i] < 0 && t.cls == Adj_cls::bidir){
+		if(t.el < 0 && t.er < 0 && t.cls == Adj_cls::bidir){
 			t.cls = Adj_cls::operand_like;
 		}
 
 		if(t.cls == Adj_cls::open_b){
 			if(t.text == "{"){
-				flush(0);
+				flush_f(0);
 			}
 
 			++depth;
 		}
 		else if(t.cls == Adj_cls::close_b){
-			flush(depth);
+			flush_f(depth);
 
 			if(depth > 0){
 				--depth;
 			}
 
 			if(t.text == "}"){
-				flush(0);
+				flush_f(0);
 			}
 		}
 		else if(t.cls == Adj_cls::semi){
-			flush(0);
+			flush_f(0);
 		}
 
 		dep[i] = depth;
@@ -608,7 +560,7 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 		bool const  
 			postfix
 			= t.cls == Adj_cls::unidir && (t.text == "++" || t.text == "--")
-			&& att_l && is_tail(el[i])
+			&& att_l && is_tail_f(t.el)
 		;
 
 		tail[i]
@@ -618,21 +570,21 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 		|| postfix;
 	}
 
-	flush(0);
-	Mark_suspects(toks, el, er, dep);
+	flush_f(0);
+	Mark_suspects(toks, dep);
 
-	for(int i = 0; i < n; ++i){
-		Adj_tok &t = toks[i];
-
-		t.gl = gl[i];
-		t.gr = gr[i];
-		t.el = el[i];
-		t.er = er[i];
-
+	for(Adj_tok &t : toks){
 		t.prio
 		= t.cls == Adj_cls::angle_open || t.cls == Adj_cls::angle_close ? Prio::bracket
 		: Prio_of(t.text, t.cls);
 	}
+}
+
+auto sak::Adjudicated_tokens(Lines const &mask, Seg_lines const &segs)->std::vector<Adj_tok>{
+	std::vector<Adj_tok> toks = Tokenize_file(mask, segs);
+	Adjudicate_tokens(toks);
+
+	return toks;
 }
 
 // 표기 판정이 확정한 꺾쇠 짝을 뽑는다.
@@ -648,20 +600,18 @@ void sak::Adjudicate_tokens(std::vector<Adj_tok> &toks){
 // §8.5 의 중첩 단계도 이제 정확하다.
 auto sak::Adjudicated_angles(std::vector<Adj_tok> const &toks)->std::vector<Angle_pair>{
 	std::vector<Angle_pair> out;
-	std::vector<int> stack;
-	int const n = static_cast<int>(toks.size());
+	std::vector<Adj_tok const *> stack;
 
-	for(int i = 0; i < n; ++i){
-		if(toks[i].cls == Adj_cls::angle_open){
-			stack.push_back(i);
+	for(Adj_tok const &t : toks){
+		if(t.cls == Adj_cls::angle_open){
+			stack.push_back(&t);
 		}
-		else if(toks[i].cls == Adj_cls::angle_close){
-			int pops = toks[i].len == 2 ? 2 : 1;
+		else if(t.cls == Adj_cls::angle_close){
+			for(int pops = t.len == 2 ? 2 : 1; pops > 0 && !stack.empty(); --pops){
+				Adj_tok const &o = *stack.back();
 
-			while(pops-- > 0 && !stack.empty()){
-				int const o = stack.back();
+				out.push_back({ o.row, o.col, t.row, t.col });
 				stack.pop_back();
-				out.push_back({ toks[o].row, toks[o].col, toks[i].row, toks[i].col });
 			}
 		}
 	}
@@ -728,26 +678,17 @@ auto sak::Prio_name(Prio const prio)->char const *{
 }
 
 auto sak::render_classes(Lines const &lines, Seg_lines const &segs)->Lines{
-	Lines const mask = render_mask(lines, segs);
-	std::vector<Adj_tok> toks = Tokenize_file(mask, segs);
-	Adjudicate_tokens(toks);
+	std::vector<Adj_tok> const toks = Adjudicated_tokens( render_mask(lines, segs), segs );
 	Lines out;
+	out.reserve(toks.size());
 
 	for(Adj_tok const &t : toks){
-		std::string s = std::to_string(t.row + 1) + ":" + std::to_string(t.col + 1) + " ";
-		s += Adj_name(t.cls);
-		s += " ";
-		s += Prio_name(t.prio);
-		s += " ";
-		s += t.cls == Adj_cls::lit ? std::string("<lit>") : t.text;
-
-		if(t.suspect){
-			s += " (suspect)";
-		}
-
-		out.push_back(s);
+		out.push_back(
+			std::to_string(t.row + 1) + ":" + std::to_string(t.col + 1)
+			+ " " + Adj_name(t.cls) + " " + Prio_name(t.prio)
+			+ " " + (t.cls == Adj_cls::lit ? "<lit>" : t.text) + (t.suspect ? " (suspect)" : "")
+		);
 	}
 
 	return out;
 }
-

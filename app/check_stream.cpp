@@ -5,20 +5,30 @@
 
 #include "check_internal.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace sak{
 	struct Shield;
 
 	static auto Is_no_space_bidir(std::string const &t)->bool;
+	static auto Is_bracket_cls(Adj_cls const c)->bool;
+	static auto Breaks_around(std::vector<Adj_tok> const &toks, int const i)->bool;
+	static auto Shielded(std::vector<Shield> const &shields, Adj_tok const &t)->bool;
 	static auto Var_decl_close_semi(std::string const &m, int const from)->int;
 
 	static auto Build_shields(
 		Lines const &mask, std::vector<Adj_tok> const &toks,
 		std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles
 	)->std::vector<Shield>;
+
+	static auto Expr_inner_rows(
+		int const rows, std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles
+	)->std::vector<char>;
 
 	static auto Brace_opens_statement_scope(Lines const &mask, Bk_pair const &p)->bool;
 }
@@ -36,6 +46,35 @@ auto sak::Is_no_space_bidir(std::string const &t)->bool{
 	return t == "::" || t == "." || t == "->" || t == ".*" || t == "->*";
 }
 
+// 괄호류(꺾쇠 포함) 토큰의 분류인가.
+auto sak::Is_bracket_cls(Adj_cls const c)->bool{
+	return
+		c == Adj_cls::open_b || c == Adj_cls::close_b
+		|| c == Adj_cls::angle_open || c == Adj_cls::angle_close
+	;
+}
+
+// i 번째 토큰의 앞이나 뒤에 개행이 있는가 — 행의 마지막 토큰 뒤에는 개행이 있다(파일의 마지막
+// 토큰도 마찬가지다).
+auto sak::Breaks_around(std::vector<Adj_tok> const &toks, int const i)->bool{
+	int const row = toks[i].row;
+
+	return
+		(i > 0 ? toks[i - 1].row != row : row > 0)
+		|| i + 1 >= static_cast<int>(toks.size()) || toks[i + 1].row != row
+	;
+}
+
+// t 가 어느 차폐 구간 안에 있는가.
+auto sak::Shielded(std::vector<Shield> const &shields, Adj_tok const &t)->bool{
+	return
+		std::any_of(
+			shields.cbegin(), shields.cend(),
+			[&t](Shield const &s)->bool{ return t.row == s.row && t.col > s.lo && t.col < s.hi; }
+		)
+	;
+}
+
 // §8.4 — 표기 판정으로 분류된 문맥 의존 토큰의 공백.
 //
 // 표기가 곧 분류이므로(표기 판정), 어느 분류의 합법 표기와도 맞지 않는 자리(unresolved)는 그 자체로
@@ -44,132 +83,77 @@ auto sak::Is_no_space_bidir(std::string const &t)->bool{
 //
 // 자동교정 힌트는 달지 않는다 — 이 자리의 공백은 분류를 싣는 신호여서, 기계가 그 유무를 뒤집는
 // 것은 서식 교정이 아니라 코드의 의미 선언을 바꾸는 일이다(신호 공백 불가침).
+//
+// 꺾쇠는 괄호라 §5.4·§5.7·§8.4·§8.5 이 맡는다. §8.4 는 **단일행 상태**의 공백만 정하므로, 무공백
+// 양방향 토큰이 개행되면(§9.1 에 따라 넣은 공백이 유지된다) 다른 행의 이웃 쪽은 보지 않는다.
+// 라벨 콜론은 왼쪽 피연산자에 붙고, 나머지 단방향은 오른쪽 피연산자에 붙는다. 단방향의 반대쪽은
+// 앞 토큰이 단어(키워드 포함)일 때만 본다 — 앞이 기호형이면 그 토큰 자신의 규칙이 그 공백을 이미
+// 정한다(중복 보고 회피). 피연산 기호형 토큰은 비기호형 토큰과 인접할 때 그 사이에 공백을 둔다.
 void sak::Check_adjudicated_space(
 	std::vector<Adj_tok> const &toks, std::vector<Violation> &out
 ){
-	for(Adj_tok const &t : toks){
-		if(t.lex != Tk_cls::skip || t.cls == Adj_cls::word || t.cls == Adj_cls::lit){
-			continue;
+	auto const  
+		says_f
+		= [&out](Adj_tok const &t, std::string const &what){
+			out.push_back({ t.row, t.col, "8.4", "'" + t.text + "': " + what });
 		}
+	;
 
-		// 꺾쇠는 괄호다 — §5.4·§5.7·§8.4·§8.5 이 맡는다.
-		if(t.cls == Adj_cls::angle_open || t.cls == Adj_cls::angle_close){
+	auto const  
+		text_at_f
+		= [&toks](int const k)->bool{
+			return k >= 0 && (toks[k].cls == Adj_cls::word || toks[k].cls == Adj_cls::lit);
+		}
+	;
+
+	for(Adj_tok const &t : toks){
+		if(
+			t.lex != Tk_cls::skip || t.cls == Adj_cls::word || t.cls == Adj_cls::lit
+			|| t.cls == Adj_cls::angle_open || t.cls == Adj_cls::angle_close
+		){
 			continue;
 		}
 
 		if(t.cls == Adj_cls::unresolved){
-			out.push_back(
-				{
-					t.row, t.col, "8.4",
-					"'" + t.text + "': spacing matches no legal token class"
-				}
-			);
-
-			continue;
+			says_f(t, "spacing matches no legal token class");
 		}
-
-		if(t.cls == Adj_cls::bidir){
+		else if(t.cls == Adj_cls::bidir){
 			bool const tight = Is_no_space_bidir(t.text);
 
-			// §8.4 는 **단일행 상태**의 공백만 정한다. 무공백 양방향 토큰이 개행되면 §9.1 에
-			// 따라 넣은 공백이 유지되므로, 이웃이 다른 행에 있으면 그 쪽은 보지 않는다.
 			bool const  
 				far_l = tight && t.el >= 0 && toks[t.el].row != t.row,
 				far_r = tight && t.er >= 0 && toks[t.er].row != t.row
 			;
 
 			if( t.el >= 0 && !far_l && (tight ? t.gl > 0 : t.gl == 0) ){
-				out.push_back(
-					{
-						t.row, t.col, "8.4",
-						"'" + t.text + "': binary operator spacing on the left"
-					}
-				);
+				says_f(t, "binary operator spacing on the left");
 			}
 
 			if( t.er >= 0 && !far_r && (tight ? t.gr > 0 : t.gr == 0) ){
-				out.push_back(
-					{
-						t.row, t.col, "8.4",
-						"'" + t.text + "': binary operator spacing on the right"
-					}
-				);
+				says_f(t, "binary operator spacing on the right");
 			}
-
-			continue;
 		}
-
-		if(t.cls == Adj_cls::unidir && t.text != "..."){
-			// 라벨 콜론은 왼쪽 피연산자에 붙고, 나머지 단방향은 오른쪽 피연산자에 붙는다.
-			bool const label = t.text == ":";
-
-			if(label){
-				if(t.er >= 0 && t.gr == 0){
-					out.push_back(
-						{ t.row, t.col, "8.4", "':': label colon needs a space after it" }
-					);
-				}
-
-				continue;
+		else if(t.cls == Adj_cls::unidir && t.text == ":"){
+			if(t.er >= 0 && t.gr == 0){
+				out.push_back({ t.row, t.col, "8.4", "':': label colon needs a space after it" });
 			}
-
+		}
+		else if(t.cls == Adj_cls::unidir && t.text != "..."){
 			if(t.er >= 0 && t.gr > 0 && t.text != "++" && t.text != "--"){
-				out.push_back(
-					{
-						t.row, t.col, "8.4",
-						"'" + t.text + "': unary operator must attach to its operand"
-					}
-				);
+				says_f(t, "unary operator must attach to its operand");
 			}
 
-			// 반대쪽 — 앞 토큰이 단어(키워드 포함)인데 붙어 있으면 공백이 빠진 것이다.
-			// 앞이 기호형이면 그 토큰 자신의 규칙이 그 공백을 이미 정한다(중복 보고 회피).
 			if(t.el >= 0 && t.gl == 0 && toks[t.el].cls == Adj_cls::word){
-				out.push_back(
-					{
-						t.row, t.col, "8.4",
-						"'" + t.text + "': space required before this unary operator"
-					}
-				);
+				says_f(t, "space required before this unary operator");
 			}
-
-			continue;
 		}
-
-		// 피연산 기호형 토큰 — 비기호형 토큰과 인접할 때 그 사이에 공백을 둔다(§8.4).
-		if(t.cls == Adj_cls::operand_like){
-			bool const  
-				word_l
-				= t.el >= 0
-				&& (
-					toks[t.el].cls == Adj_cls::word || toks[t.el].cls == Adj_cls::lit
-				)
-			;
-
-			bool const  
-				word_r
-				= t.er >= 0
-				&& (
-					toks[t.er].cls == Adj_cls::word || toks[t.er].cls == Adj_cls::lit
-				)
-			;
-
-			if(word_l && t.gl == 0){
-				out.push_back(
-					{
-						t.row, t.col, "8.4",
-						"'" + t.text + "': operand-like token needs a space on the left"
-					}
-				);
+		else if(t.cls == Adj_cls::operand_like){
+			if( text_at_f(t.el) && t.gl == 0 ){
+				says_f(t, "operand-like token needs a space on the left");
 			}
 
-			if(word_r && t.gr == 0){
-				out.push_back(
-					{
-						t.row, t.col, "8.4",
-						"'" + t.text + "': operand-like token needs a space on the right"
-					}
-				);
+			if( text_at_f(t.er) && t.gr == 0 ){
+				says_f(t, "operand-like token needs a space on the right");
 			}
 		}
 	}
@@ -184,71 +168,50 @@ void sak::Check_adjudicated_space(
 //
 // 세미콜론과 괄호(꺾쇠 포함)의 자리는 §5.4·§5.5 가 정하므로 여기서 보지 않는다.
 // 용의 위에 선 판정은 그 판정보다 확실할 수 없으므로 함께 용의로 내린다.
+// `:`(상속·생성자 멤버초기화·enum 기반 타입)와 `->`(후행반환)는 §5.5 낫괄호의 여는 키워드다.
+// 낫괄호가 다중행이면 그 여는 쪽은 행의 마지막에 와야 하므로(§5.4), 행 끝에 선 것이 곧 정본이다.
+// 이 두 토큰의 자리는 §5.5 검사가 맡는다.
 void sak::Check_break_form(std::vector<Adj_tok> const &toks, std::vector<Violation> &out){
-	int const n = static_cast<int>(toks.size());
-
-	for(int i = 0; i < n; ++i){
+	for( int i = 0, n = static_cast<int>(toks.size()); i < n; ++i ){
 		Adj_tok const &t = toks[i];
 
-		bool const  
-			governed_elsewhere
-			= t.cls == Adj_cls::semi || t.cls == Adj_cls::open_b
-			|| t.cls == Adj_cls::close_b || t.cls == Adj_cls::angle_open
-			|| t.cls == Adj_cls::angle_close
-		;
-
-		if(t.prio == Prio::none || governed_elsewhere){
+		if( t.prio == Prio::none || t.cls == Adj_cls::semi || Is_bracket_cls(t.cls) ){
 			continue;
 		}
 
 		bool const  
 			line_final = i + 1 < n && toks[i + 1].row != t.row,
-			line_first = i > 0 && toks[i - 1].row != t.row
+			line_first = i > 0 && toks[i - 1].row != t.row,
+			bidir = t.cls == Adj_cls::bidir && t.text != ":" && t.text != "->"
 		;
 
 		V_cat const cat = t.suspect ? V_cat::suspect : V_cat::violation;
 
-		// `:`(상속·생성자 멤버초기화·enum 기반 타입)와 `->`(후행반환)는 §5.5 낫괄호의 여는
-		// 키워드다. 낫괄호가 다중행이면 그 여는 쪽은 행의 마지막에 와야 하므로(§5.4), 행 끝에
-		// 선 것이 곧 정본이다. 이 두 토큰의 자리는 §5.5 검사가 맡는다.
-		bool const opens_cbracket = t.text == ":" || t.text == "->";
-
-		if(t.cls == Adj_cls::bidir && line_final && !opens_cbracket){
-			Violation  
-				v{
+		if(bidir && line_final){
+			out.push_back(
+				{
 					t.row, t.col, "9.1",
-					"'" + t.text + "': binary operator must lead the next line, not trail this one"
+					"'" + t.text + "': binary operator must lead the next line, not trail this one",
+					Fix_kind::none, 0, 0, cat
 				}
-			;
-
-			v.cat = cat;
-			out.push_back(v);
-
-			continue;
+			);
 		}
-
-		if(t.cls == Adj_cls::comma && line_first){
+		else if(t.cls == Adj_cls::comma && line_first){
 			out.push_back(
 				{ t.row, t.col, "9.1", "',': separator must stay on the line it ends" }
 			);
-
-			continue;
 		}
-
-		if(
-			t.cls == Adj_cls::bidir && line_first && Is_no_space_bidir(t.text)
-			&& !opens_cbracket
+		else if(
+			bidir && line_first && Is_no_space_bidir(t.text)
 			&& i + 1 < n && toks[i + 1].row == t.row && t.gr == 0
 		){
-			Violation  
-				v{
+			out.push_back(
+				{
 					t.row, t.col, "9.1",
-					"'" + t.text + "': the space inserted for the break must be kept after it"
+					"'" + t.text + "': the space inserted for the break must be kept after it",
+					Fix_kind::none, 0, 0, cat
 				}
-			;
-
-			v.cat = cat;
-			out.push_back(v);
+			);
 		}
 	}
 }
@@ -257,38 +220,23 @@ void sak::Check_break_form(std::vector<Adj_tok> const &toks, std::vector<Violati
 // 나열 + 같은 행의 종결 `;`)이면 그 `;` 의 열을 돌려준다. 아니면 -1. 선언자 머리는 식별자와
 // `*`·`&`·`(` 만 인정하고, `;` 는 괄호 깊이 0 에서 찾는다.
 auto sak::Var_decl_close_semi(std::string const &m, int const from)->int{
-	int const n = static_cast<int>(m.size());
-	int i = from, ws = 0;
+	std::size_t const head = m.find_first_not_of(" \t", from);
 
-	while( i < n && (m[i] == ' ' || m[i] == '\t') ){
-		++i;
-		++ws;
-	}
-
-	bool const  
-		head
-		= ws != 0 && i < n
-		&& ( is_word_char(m[i]) || m[i] == '*' || m[i] == '&' || m[i] == '(' )
-	;
-
-	if(!head){
+	if(
+		head == std::string::npos || head == static_cast<std::size_t>(from)
+		|| ( !is_word_char(m[head]) && m[head] != '*' && m[head] != '&' && m[head] != '(' )
+	){
 		return -1;
 	}
 
-	for(int depth = 0; i < n; ++i){
-		char const c = m[i];
-
-		if(c == '(' || c == '[' || c == '{'){
+	for( int i = static_cast<int>(head), n = static_cast<int>(m.size()), depth = 0; i < n; ++i ){
+		if(m[i] == '(' || m[i] == '[' || m[i] == '{'){
 			++depth;
 		}
-		else if(c == ')' || c == ']' || c == '}'){
-			if(depth == 0){
-				return -1;
-			}
-
-			--depth;
+		else if( (m[i] == ')' || m[i] == ']' || m[i] == '}') && depth-- == 0 ){
+			return -1;
 		}
-		else if(c == ';' && depth == 0){
+		else if(m[i] == ';' && depth == 0){
 			return i;
 		}
 	}
@@ -298,11 +246,14 @@ auto sak::Var_decl_close_semi(std::string const &m, int const from)->int{
 
 // §6.2 — 단일행 괄호(실괄호·낫괄호)의 안은 통째로 하나의 피연산 토큰이라 개행 경쟁에
 // 노출되지 않는다. 경쟁 판정이 보지 말아야 할 안쪽 구간들을 차폐면으로 모은다.
+//   · 단일행 실괄호·꺾쇠의 안.
+//   · 변수 선언문의 단일행 낫괄호 — 다중행 타입(인라인 타입 정의 `}`, 꺾쇠 타입의 `>::사슬`)이
+//     끝난 뒤부터 같은 행의 종결 `;` 까지. 안의 구분자·초기화자는 경쟁에 노출되지 않는다.
+//   · 단일행 콜론 낫괄호 — `:` 다음부터 그 행을 닫는 `{` 까지.
 auto sak::Build_shields(
 	Lines const &mask, std::vector<Adj_tok> const &toks,
 	std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles
 )->std::vector<Shield>{
-	int const n = static_cast<int>(toks.size());
 	std::vector<Shield> shields;
 
 	for(Bk_pair const &p : pairs){
@@ -317,41 +268,30 @@ auto sak::Build_shields(
 		}
 	}
 
-	// 변수 선언문의 단일행 낫괄호 — 다중행 타입(인라인 타입 정의)이 끝난 `}` 뒤부터 같은
-	// 행의 종결 `;` 까지가 하나의 피연산 토큰이다. 안의 구분자·초기화자는 경쟁에 노출되지
-	// 않는다.
 	for(Bk_pair const &p : pairs){
-		if( p.o_row != p.c_row && Is_inline_type_close(mask, p) ){
-			int const semi = Var_decl_close_semi(mask[p.c_row], p.c_col + p.c_len);
-
-			if(semi >= 0){
-				shields.push_back({ p.c_row, p.c_col, semi });
-			}
+		if(
+			int const semi
+				= p.o_row != p.c_row && Is_inline_type_close(mask, p)
+				? Var_decl_close_semi(mask[p.c_row], p.c_col + p.c_len) : -1
+			;
+			semi >= 0
+		){
+			shields.push_back({ p.c_row, p.c_col, semi });
 		}
 	}
 
-	// 다중행 꺾쇠 타입(`>::사슬`)의 변수 선언문도 동일하다 — 사슬이 끝난 지점 뒤부터 종결
-	// `;` 까지가 단일행 낫괄호다.
 	for(Angle_pair const &a : angles){
-		if(a.o_row == a.c_row){
-			continue;
-		}
-
-		int const chain = Angle_chain_end(mask[a.c_row], a.c_col + 1);
-
-		if(chain < 0){
-			continue;
-		}
-
-		int const semi = Var_decl_close_semi(mask[a.c_row], chain);
-
-		if(semi >= 0){
+		if(
+			int const chain = a.o_row != a.c_row ? Angle_chain_end(mask[a.c_row], a.c_col + 1) : -1,
+				semi = chain < 0 ? -1 : Var_decl_close_semi(mask[a.c_row], chain)
+			;
+			semi >= 0
+		){
 			shields.push_back({ a.c_row, a.c_col, semi });
 		}
 	}
 
-	// 단일행 콜론 낫괄호 — `:` 다음부터 그 행을 닫는 `{` 까지가 하나의 피연산 토큰이다.
-	for(int i = 0; i < n; ++i){
+	for( int i = 0, n = static_cast<int>(toks.size()); i < n; ++i ){
 		if(toks[i].cls != Adj_cls::bidir || toks[i].text != ":"){
 			continue;
 		}
@@ -378,201 +318,156 @@ auto sak::Build_shields(
 //
 // 단일행 괄호 안은 통째로 하나의 피연산 토큰이라(§6.2) 경쟁에 노출되지 않는다 — 생성자
 // 멤버초기화 리스트·상속 리스트·변수 선언문처럼 단일행 낫괄호를 이루는 자리도
-// 마찬가지다(§5.5).
+// 마찬가지다(§5.5). 다중행 괄호의 여닫는 토큰만 괄호 우선순위를 갖고(단일행 괄호는 갖지 않는다),
+// 괄호의 다중행 상태는 그 짝이 여러 행에 걸쳤는지로 본다.
 void sak::Check_break_competition(
 	Lines const &mask, std::vector<Adj_tok> const &toks,
 	std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles,
 	std::vector<Violation> &out
 ){
 	int const n = static_cast<int>(toks.size());
-
-	if(n == 0){
-		return;
-	}
-
 	std::vector<Shield> const shields = Build_shields(mask, toks, pairs, angles);
 
 	auto const  
-		shielded
-		= [&shields](Adj_tok const &t)->bool{
-			for(Shield const &s : shields){
-				if(t.row == s.row && t.col > s.lo && t.col < s.hi){
-					return true;
-				}
-			}
-
-			return false;
-		}
-	;
-
-	// 다중행 괄호의 여닫는 토큰만 괄호 우선순위를 갖는다(§6.2 — 단일행 괄호는 갖지 않는다).
-	auto const  
-		ml_bracket_tok
+		ml_bracket_f
 		= [&pairs, &angles](Adj_tok const &t)->bool{
-			for(Bk_pair const &p : pairs){
-				bool const  
-					hit
-					= (t.row == p.o_row && t.col == p.o_col)
-					|| (t.row == p.c_row && t.col == p.c_col)
-				;
-
-				if(hit && p.o_row != p.c_row){
-					return true;
+			auto const  
+				hit_f
+				= [&t](int const o_row, int const o_col, int const c_row, int const c_col)->bool{
+					return
+						o_row != c_row
+						&& (
+							(t.row == o_row && t.col == o_col) || (t.row == c_row && t.col == c_col)
+						)
+					;
 				}
-			}
+			;
 
-			for(Angle_pair const &a : angles){
-				bool const  
-					hit
-					= (t.row == a.o_row && t.col == a.o_col)
-					|| (t.row == a.c_row && t.col == a.c_col)
-				;
-
-				if(hit && a.o_row != a.c_row){
-					return true;
-				}
-			}
-
-			return false;
-		}
-	;
-
-	auto const  
-		is_bracket
-		= [](Adj_tok const &t)->bool{
 			return
-				t.cls == Adj_cls::open_b || t.cls == Adj_cls::close_b
-				|| t.cls == Adj_cls::angle_open || t.cls == Adj_cls::angle_close
-			;
-		}
-	;
-
-	// 그 토큰의 유효 우선순위 — 단일행 괄호는 없는 것으로 본다.
-	auto const  
-		eff_prio
-		= [&is_bracket, &ml_bracket_tok](Adj_tok const &t)->Prio{
-			if( is_bracket(t) ){
-				return ml_bracket_tok(t) ? Prio::bracket : Prio::none;
-			}
-
-			return t.prio;
-		}
-	;
-
-	// 다중행 상태 — 괄호는 그 짝이 여러 행에 걸쳤는지로, 나머지는 인접한 개행이 있는지로 본다.
-	// 행의 마지막 토큰 뒤에는 개행이 있다 — 파일의 마지막 토큰도 마찬가지다.
-	auto const  
-		multiline
-		= [&toks, n, &is_bracket, &ml_bracket_tok](int const i)->bool{
-			if( is_bracket(toks[i]) ){
-				return ml_bracket_tok(toks[i]);
-			}
-
-			bool const  
-				lead = i > 0 ? toks[i - 1].row != toks[i].row : toks[i].row > 0,
-				trail = i + 1 < n ? toks[i + 1].row != toks[i].row : true
-			;
-
-			return lead || trail;
-		}
-	;
-
-	auto const  
-		report
-		= [&toks, n, &out, &shielded, &eff_prio, &multiline](
-			int const owner, int const lo_row, int const hi_row
-		)->void{
-			Prio const own = eff_prio(toks[owner]);
-
-			for(int j = 0; j < n; ++j){
-				if(j == owner || toks[j].row < lo_row || toks[j].row > hi_row){
-					continue;
-				}
-
-				Prio const p = eff_prio(toks[j]);
-
-				bool const  
-					competes
-					= p != Prio::none && p < own && !multiline(j) && !shielded(toks[j])
-				;
-
-				if(!competes){
-					continue;
-				}
-
-				Violation  
-					v{
-						toks[j].row, toks[j].col, "9.2",
-						"'" + toks[j].text
-						+ "': single-line token outranks the multi-line '"
-						+ toks[owner].text + "' sharing its break-competition range"
+				std::any_of(
+					pairs.cbegin(), pairs.cend(),
+					[&hit_f](Bk_pair const &p)->bool{
+						return hit_f(p.o_row, p.o_col, p.c_row, p.c_col);
 					}
-				;
+				)
+				|| std::any_of(
+					angles.cbegin(), angles.cend(),
+					[&hit_f](Angle_pair const &a)->bool{
+						return hit_f(a.o_row, a.o_col, a.c_row, a.c_col);
+					}
+				)
+			;
+		}
+	;
 
-				if(toks[j].suspect || toks[owner].suspect){
-					v.cat = V_cat::suspect;
+	auto const  
+		eff_prio_f
+		= [&ml_bracket_f](Adj_tok const &t)->Prio{
+			return
+				!Is_bracket_cls(t.cls) ? t.prio
+				: ml_bracket_f(t) ? Prio::bracket
+				: Prio::none
+			;
+		}
+	;
+
+	auto const  
+		multiline_f
+		= [&toks, &ml_bracket_f](int const i)->bool{
+			return Is_bracket_cls(toks[i].cls) ? ml_bracket_f(toks[i]) : Breaks_around(toks, i);
+		}
+	;
+
+	auto const  
+		report_f
+		= [&](int const owner, int const lo_row, int const hi_row){
+			Prio const own = eff_prio_f(toks[owner]);
+
+			int const  
+				from
+				= static_cast<int>(
+					std::lower_bound(
+						toks.cbegin(), toks.cend(), lo_row,
+						[](Adj_tok const &t, int const row)->bool{ return t.row < row; }
+					)
+					- toks.cbegin()
+				)
+			;
+
+			for(int j = from; j < n && toks[j].row <= hi_row; ++j){
+				if(j == owner){
+					continue;
 				}
 
-				out.push_back(v);
+				if(
+					Prio const p = eff_prio_f(toks[j]);
+					p != Prio::none && p < own && !multiline_f(j) && !Shielded(shields, toks[j])
+				){
+					out.push_back(
+						{
+							toks[j].row, toks[j].col, "9.2",
+							"'" + toks[j].text
+							+ "': single-line token outranks the multi-line '"
+							+ toks[owner].text + "' sharing its break-competition range",
+							Fix_kind::none, 0, 0,
+							toks[j].suspect || toks[owner].suspect
+							? V_cat::suspect
+							: V_cat::violation
+						}
+					);
+				}
 			}
 		}
 	;
 
 	for(int i = 0; i < n; ++i){
-		if( eff_prio(toks[i]) == Prio::none || !multiline(i) ){
+		if( eff_prio_f(toks[i]) == Prio::none || !multiline_f(i) || Is_bracket_cls(toks[i].cls) ){
 			continue;
 		}
 
-		// 세미콜론은 예외적으로 자기 행만을 경쟁 범위로 갖는다.
 		if(toks[i].cls == Adj_cls::semi){
-			report(i, toks[i].row, toks[i].row);
+			report_f(i, toks[i].row, toks[i].row);
 
 			continue;
-		}
-
-		if( is_bracket(toks[i]) ){
-			continue;   // 괄호는 짝을 아는 아래 루프에서 본다
 		}
 
 		if(i > 0 && toks[i - 1].row != toks[i].row){
-			report(i, toks[i].row - 1, toks[i].row);
+			report_f(i, toks[i].row - 1, toks[i].row);
 		}
 
 		if(i + 1 < n && toks[i + 1].row != toks[i].row){
-			report(i, toks[i].row, toks[i].row + 1);
+			report_f(i, toks[i].row, toks[i].row + 1);
 		}
 	}
 
-	// 다중행 괄호 — 경쟁 범위는 여는 괄호가 있는 행과 닫는 괄호가 있는 행이다.
 	auto const  
-		tok_at
-		= [&toks, n](int const row, int const col)->int{
-			for(int i = 0; i < n; ++i){
-				if(toks[i].row == row && toks[i].col == col){
-					return i;
-				}
-			}
+		owner_f
+		= [&toks, &report_f](int const o_row, int const o_col, int const c_row){
+			auto const  
+				it
+				= std::find_if(
+					toks.cbegin(), toks.cend(),
+					[o_row, o_col](Adj_tok const &t)->bool{
+						return t.row == o_row && t.col == o_col;
+					}
+				)
+			;
 
-			return -1;
+			if(o_row != c_row && it != toks.cend()){
+				int const i = static_cast<int>(it - toks.cbegin());
+
+				report_f(i, o_row, o_row);
+				report_f(i, c_row, c_row);
+			}
 		}
 	;
 
 	for(Bk_pair const &p : pairs){
-		int const i = p.o_row != p.c_row ? tok_at(p.o_row, p.o_col) : -1;
-
-		if(i >= 0){
-			report(i, p.o_row, p.o_row);
-			report(i, p.c_row, p.c_row);
-		}
+		owner_f(p.o_row, p.o_col, p.c_row);
 	}
 
 	for(Angle_pair const &a : angles){
-		int const i = a.o_row != a.c_row ? tok_at(a.o_row, a.o_col) : -1;
-
-		if(i >= 0){
-			report(i, a.o_row, a.o_row);
-			report(i, a.c_row, a.c_row);
-		}
+		owner_f(a.o_row, a.o_col, a.c_row);
 	}
 }
 
@@ -586,19 +481,17 @@ void sak::Check_break_competition(
 //   · 경쟁자가 없으면 적법한 ▽ 개행 — 침묵한다.
 //   · 사이에 공행이 끼었거나 들여쓰기가 어긋난 형태(전개 변수선언 후보)는 표기만으로 못
 //     가린다 — 종전대로 용의로 지목한다.
+// 괄호류는 단일행이면 우선순위가 없고 다중행이면 ▽ 보다 낮으니(§6.2) 경쟁자가 아니다. 용의가
+// 아닌 경쟁자를 만나면 거기서 멈추고, 용의만 있으면 마지막 용의를 들어 용의로 지목한다.
 void sak::Check_word_paren_vop(
 	Lines const &lines, Lines const &mask, std::vector<Adj_tok> const &toks,
 	std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles,
 	std::vector<Violation> &out
 ){
-	int const  
-		rows = static_cast<int>(mask.size()),
-		n = static_cast<int>(toks.size())
-	;
-
+	int const n = static_cast<int>(toks.size());
 	std::vector<Shield> const shields = Build_shields(mask, toks, pairs, angles);
 
-	for(int r = 0; r < rows; ++r){
+	for( int r = 0, rows = static_cast<int>(mask.size()); r < rows; ++r ){
 		int const l = Last_significant_col(mask[r]);
 
 		if(l < 0 || mask[r][l] != ')'){
@@ -607,20 +500,13 @@ void sak::Check_word_paren_vop(
 
 		bool crossed = false;
 		int const nr = Next_code_row_over_blanks(lines, mask, r, crossed);
-
-		if(nr < 0){
-			continue;
-		}
-
-		int const nc = First_significant_col(mask[nr]);
+		int const nc = nr < 0 ? -1 : First_significant_col(mask[nr]);
 
 		if( nc < 0 || !is_word_char(mask[nr][nc]) ){
 			continue;
 		}
 
-		int pr = r, pc = l;
-
-		if( Match_bracket_back(mask, '(', ')', pr, pc) && pr != r ){
+		if( int pr = r, pc = l; Match_bracket_back(mask, '(', ')', pr, pc) && pr != r ){
 			continue;
 		}
 
@@ -639,188 +525,135 @@ void sak::Check_word_paren_vop(
 			continue;
 		}
 
-		// ▽ 경쟁 — 두 행에서 ▽ 보다 높은 단일행 연산 토큰을 찾는다. 괄호류는 단일행이면
-		// 우선순위가 없고 다중행이면 ▽ 보다 낮으니(§6.2) 경쟁자가 아니다.
 		int hit = -1;
 		bool solid = false;
 
 		for(int j = 0; j < n && !solid; ++j){
 			Adj_tok const &t = toks[j];
 
-			bool const  
-				bracket_cls
-				= t.cls == Adj_cls::open_b || t.cls == Adj_cls::close_b
-				|| t.cls == Adj_cls::angle_open || t.cls == Adj_cls::angle_close
-			;
-
-			if( (t.row != r && t.row != nr) || bracket_cls || t.prio >= Prio::vop ){
-				continue;
+			if(
+				(t.row == r || t.row == nr) && !Is_bracket_cls(t.cls) && t.prio < Prio::vop
+				&& !Breaks_around(toks, j) && !Shielded(shields, t)
+			){
+				hit = j;
+				solid = !t.suspect;
 			}
+		}
 
-			bool const  
-				lead = j > 0 ? toks[j - 1].row != t.row : t.row > 0,
-				trail = j + 1 < n ? toks[j + 1].row != t.row : true
-			;
-
-			if(lead || trail){
-				continue;
-			}
-
-			bool inside = false;
-
-			for(Shield const &s : shields){
-				if(t.row == s.row && t.col > s.lo && t.col < s.hi){
-					inside = true;
-
-					break;
+		if(hit >= 0){
+			out.push_back(
+				{
+					nr, nc, "4.3",
+					"newline after single-line ')' before a word: single-line '" + toks[hit].text
+					+ "' outranks the virtual operator (9.2) — cohere it,"
+					" or it is a statement macro",
+					Fix_kind::none, 0, 0, solid ? V_cat::violation : V_cat::suspect
 				}
-			}
-
-			if(inside){
-				continue;
-			}
-
-			hit = j;
-			solid = !t.suspect;
+			);
 		}
-
-		if(hit < 0){
-			continue;
-		}
-
-		Violation  
-			v{
-				nr, nc, "4.3",
-				"newline after single-line ')' before a word: single-line '" + toks[hit].text
-				+ "' outranks the virtual operator (9.2) — cohere it, or it is a statement macro"
-			}
-		;
-
-		if(!solid){
-			v.cat = V_cat::suspect;
-		}
-
-		out.push_back(v);
 	}
+}
+
+// 표현식 괄호(`(` `[` `[[`, 그리고 꺾쇠)의 안쪽 행들 — 문장이 아니라 괄호의 이음줄이다.
+// 중괄호는 다르다: 그 안에는 문장이 살기 때문에 제외한다.
+auto sak::Expr_inner_rows(
+	int const rows, std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles
+)->std::vector<char>{
+	std::vector<char> inner(rows, 0);
+
+	auto const  
+		mark_f
+		= [&inner, rows](int const o_row, int const c_row){
+			for(int r = o_row + 1; r < c_row && r < rows; ++r){
+				inner[r] = 1;
+			}
+		}
+	;
+
+	for(Bk_pair const &p : pairs){
+		if(p.kind != '{'){
+			mark_f(p.o_row, p.c_row);
+		}
+	}
+
+	for(Angle_pair const &a : angles){
+		mark_f(a.o_row, a.c_row);
+	}
+
+	return inner;
 }
 
 // §9.4 잔여 — 다중행 기호형 토큰이 형성한 개행 경쟁 범위에 인접한 위·아래 행은 공행이어야 하고,
 // 그 범위 안에는 공행이 있을 수 없다. 다중행 괄호 쪽은 Check_bracket_blank_line 이 맡으므로,
 // 여기서는 괄호와 세미콜론을 뺀 나머지 토큰(곧 다중행 이항 연산자)이 만든 범위만 본다.
+// 표현식 괄호의 안쪽 행들은 공행이 설 자리가 아니며, 그 괄호의 공행은 Check_bracket_blank_line 이
+// 이미 본다.
 void sak::Check_operator_blank_line(
 	Lines const &lines, Lines const &mask, std::vector<Adj_tok> const &toks,
 	std::vector<Bk_pair> const &pairs, std::vector<Violation> &out
 ){
-	int const  
-		n = static_cast<int>(toks.size()),
-		rows = static_cast<int>(lines.size())
-	;
-
-	// 표현식 괄호(`(` `[` `[[`)의 안쪽 행들은 문장이 아니라 괄호의 이음줄이다 — 공행이 설 자리가
-	// 아니며, 그 괄호의 공행은 Check_bracket_blank_line 이 이미 본다. 중괄호는 다르다: 그 안에는
-	// 문장이 살기 때문에 §9.4 가 그대로 적용된다.
-	std::vector<char> inner(rows, 0);
-
-	for(Bk_pair const &p : pairs){
-		if(p.kind == '{'){
-			continue;
-		}
-
-		for(int r = p.o_row + 1; r < p.c_row && r < rows; ++r){
-			inner[r] = 1;
-		}
-	}
-
+	int const rows = static_cast<int>(lines.size());
+	std::vector<char> const inner = Expr_inner_rows(rows, pairs, {});
 	std::vector<char> in_range(rows, 0);
 
-	for(int i = 0; i < n; ++i){
+	for( int i = 0, n = static_cast<int>(toks.size()); i < n; ++i ){
 		Adj_tok const &t = toks[i];
 
-		bool const  
-			governed_elsewhere
-			= t.prio == Prio::none || t.cls == Adj_cls::semi
-			|| t.cls == Adj_cls::open_b || t.cls == Adj_cls::close_b
-			|| t.cls == Adj_cls::angle_open || t.cls == Adj_cls::angle_close
-		;
-
-		if(governed_elsewhere){
+		if( t.prio == Prio::none || t.cls == Adj_cls::semi || Is_bracket_cls(t.cls) ){
 			continue;
 		}
 
 		if(i > 0 && toks[i - 1].row != t.row){
 			for(int r = toks[i - 1].row + 1; r < t.row; ++r){
 				if( Is_blank_row(lines[r]) ){
-					out.push_back(
-						{ r, 0, "9.4", "blank line inside a break-competition range" }
-					);
+					out.push_back({ r, 0, "9.4", "blank line inside a break-competition range" });
 				}
 			}
 
-			in_range[ toks[i - 1].row ] = 1;
-			in_range[t.row] = 1;
+			in_range[ toks[i - 1].row ] = in_range[t.row] = 1;
 		}
 
 		if(i + 1 < n && toks[i + 1].row != t.row){
-			in_range[t.row] = 1;
-			in_range[ toks[i + 1].row ] = 1;
+			in_range[t.row] = in_range[ toks[i + 1].row ] = 1;
 		}
 	}
 
-	for(int r = 0; r < rows; ++r){
-		if(in_range[r] == 0){
+	auto const  
+		abuts_f
+		= [&lines, &mask](int const nb, int const r)->bool{
+			return
+				!Is_blank_row(lines[nb]) && Has_code(mask[nb])
+				&& Indent_depth(lines[nb]) == Indent_depth(lines[r])
+			;
+		}
+	;
+
+	for(int lo = 0; lo < rows; ++lo){
+		if(in_range[lo] == 0){
 			continue;
 		}
 
-		int lo = r, hi = r;
+		auto const end = std::find(in_range.cbegin() + lo, in_range.cend(), 0);
+		int const hi = static_cast<int>(end - in_range.cbegin()) - 1;
 
-		while(hi + 1 < rows && in_range[hi + 1] != 0){
-			++hi;
-		}
-
-		r = hi;
-
-		if(inner[lo] != 0 || inner[hi] != 0){
-			continue;
-		}
-
-		if(lo > 0){
-			int const nr = lo - 1;
-
-			bool const  
-				collides
-				= !Is_blank_row(lines[nr]) && Has_code(mask[nr])
-				&& Indent_depth(lines[nr]) == Indent_depth(lines[lo])
-				&& (
-					Last_code_char(mask[nr]) == ';'
-					|| Last_code_char(mask[nr]) == '}'
-				)
+		if(inner[lo] == 0 && inner[hi] == 0){
+			if(
+				lo > 0 && abuts_f(lo - 1, lo)
+				&& ( Last_code_char(mask[lo - 1]) == ';' || Last_code_char(mask[lo - 1]) == '}' )
 				&& !Continues_statement(mask[lo], false)
-			;
+			){
+				out.push_back({ lo, 0, "9.4", "missing blank line above multi-line operator" });
+			}
 
-			if(collides){
-				out.push_back(
-					{ lo, 0, "9.4", "missing blank line above multi-line operator" }
-				);
+			if(
+				hi + 1 < rows && abuts_f(hi + 1, hi) && Last_code_char(mask[hi]) == ';'
+				&& !Continues_statement(mask[hi + 1], true)
+			){
+				out.push_back({ hi, 0, "9.4", "missing blank line below multi-line operator" });
 			}
 		}
 
-		if(hi + 1 < rows){
-			int const nr = hi + 1;
-
-			bool const  
-				collides
-				= !Is_blank_row(lines[nr]) && Has_code(mask[nr])
-				&& Indent_depth(lines[nr]) == Indent_depth(lines[hi])
-				&& Last_code_char(mask[hi]) == ';'
-				&& !Continues_statement(mask[nr], true)
-			;
-
-			if(collides){
-				out.push_back(
-					{ hi, 0, "9.4", "missing blank line below multi-line operator" }
-				);
-			}
-		}
+		lo = hi;
 	}
 }
 
@@ -828,21 +661,13 @@ void sak::Check_operator_blank_line(
 // 이중 부정은 `- -x` 가 아니라 `-(-x)` 다. 문맥 불변 자리는 Check_unary_juxtaposition 이 이미
 // 보므로, 여기서는 판정이 있어야만 보이는 자리(앞이 키워드인 경우 등)를 마저 본다.
 void sak::Check_unary_pair(std::vector<Adj_tok> const &toks, std::vector<Violation> &out){
-	int const n = static_cast<int>(toks.size());
-
-	for(int i = 0; i + 1 < n; ++i){
-		Adj_tok const &t = toks[i];
-
-		bool const  
-			pair
-			= t.cls == Adj_cls::unidir && (t.text == "-" || t.text == "+")
+	for( int i = 0, n = static_cast<int>(toks.size()); i + 1 < n; ++i ){
+		if(
+			Adj_tok const &t = toks[i];
+			t.cls == Adj_cls::unidir && (t.text == "-" || t.text == "+")
 			&& toks[i + 1].text == t.text && toks[i + 1].row == t.row
-		;
-
-		if(pair){
-			out.push_back(
-				{ t.row, t.col, "3", "unary operators need parentheses, not space" }
-			);
+		){
+			out.push_back({ t.row, t.col, "3", "unary operators need parentheses, not space" });
 		}
 	}
 }
@@ -861,38 +686,26 @@ void sak::Check_qualifier_prefix(
 		}
 	;
 
-	int const n = static_cast<int>(toks.size());
-
-	for(int i = 0; i < n; ++i){
+	for( int i = 0, n = static_cast<int>(toks.size()); i < n; ++i ){
 		Adj_tok const &t = toks[i];
 
-		bool const  
-			qualifier
-			= t.cls == Adj_cls::word
-			&& (t.text == "const" || t.text == "volatile" || t.text == "constexpr")
-		;
-
-		if(!qualifier){
+		if(
+			t.cls != Adj_cls::word
+			|| (t.text != "const" && t.text != "volatile" && t.text != "constexpr")
+		){
 			continue;
 		}
 
-		int const p = i - 1;
-
-		bool prefixed = p < 0;
-
-		if(p >= 0){
-			Adj_cls const lc = toks[p].cls;
-
+		bool const  
 			prefixed
-			= lc == Adj_cls::semi || lc == Adj_cls::comma
-			|| (lc == Adj_cls::open_b && toks[p].text != "[");
-
-			for(char const * const m : Modifiers){
-				if(lc == Adj_cls::word && toks[p].text == m){
-					prefixed = true;
-				}
-			}
-		}
+			= i == 0 || toks[i - 1].cls == Adj_cls::semi || toks[i - 1].cls == Adj_cls::comma
+			|| (toks[i - 1].cls == Adj_cls::open_b && toks[i - 1].text != "[")
+			|| (
+				toks[i - 1].cls == Adj_cls::word
+				&& std::find( std::begin(Modifiers), std::end(Modifiers), toks[i - 1].text )
+				!= std::end(Modifiers)
+			)
+		;
 
 		if(prefixed){
 			out.push_back(
@@ -915,7 +728,8 @@ void sak::Check_qualifier_prefix(
 // 개행을 둔 것(§9.3 — 발생원 목록 밖의 개행)이다. 어느 쪽이든 위반이므로 위양성 없이 확정한다.
 // 두 행 사이의 순수 공행은 건너서 본다 — 공행은 발생원이 아니라 인가된 자리에 쌓인 형상(§9.4)
 // 이므로, 공행을 끼워도 무허가 개행은 합법이 되지 않는다. 공행 판정은 raw 행으로 한다(컷마스크
-// 에서는 주석 전용 행이 잘려 공백행처럼 보이기 때문).
+// 에서는 주석 전용 행이 잘려 공백행처럼 보이기 때문). 2칸 마커는 주석을 걷어낸 행의 꼬리에
+// 정확히 2칸이다.
 void sak::Check_unmarked_wrap(
 	Lines const &lines, Lines const &cut_lines, Lines const &cut_mask,
 	std::vector<Violation> &out
@@ -925,9 +739,7 @@ void sak::Check_unmarked_wrap(
 		= { "return", "throw", "using", "case", "co_return", "co_yield", "else", "do", "try" }
 	;
 
-	int const rows = static_cast<int>(cut_mask.size());
-
-	for(int r = 0; r < rows; ++r){
+	for( int r = 0, rows = static_cast<int>(cut_mask.size()); r < rows; ++r ){
 		std::string const &a = cut_mask[r];
 
 		if( !Has_code(a) ){
@@ -942,42 +754,15 @@ void sak::Check_unmarked_wrap(
 		}
 
 		std::string const &b = cut_mask[nr];
+		int const a_end = Last_significant_col(a), b_beg = First_significant_col(b);
 
-		int const  
-			a_end = Last_significant_col(a),
-			b_beg = First_significant_col(b)
-		;
-
-		if(a_end < 0 || b_beg < 0){
-			continue;
-		}
-
-		bool const  
-			word_pair
-			= is_word_char(a[a_end])
-			&& is_word_char(b[b_beg]) && !std::isdigit( static_cast<unsigned char>(b[b_beg]) )
-		;
-
-		if(!word_pair){
-			continue;
-		}
-
-		// 앞 행을 끝맺은 단어를 떠 본다 — 낫괄호를 여는 키워드면 적법하다.
-		std::string const last_word = Word_ending_at(a, a_end);
-		bool opener = false;
-
-		for(char const * const w : Openers){
-			if(last_word == w){
-				opener = true;
-			}
-		}
-
-		if(opener){
-			continue;
-		}
-
-		// §5.5 2칸 마커 — 주석을 걷어낸 행의 꼬리에 정확히 2칸.
-		if( Tail_spaces(cut_lines[r]) == 2 ){
+		if(
+			a_end < 0 || b_beg < 0 || !is_word_char(a[a_end]) || !is_word_char(b[b_beg])
+			|| std::isdigit( static_cast<unsigned char>(b[b_beg]) )
+			|| std::find( std::begin(Openers), std::end(Openers), Word_ending_at(a, a_end) )
+			!= std::end(Openers)
+			|| Tail_spaces(cut_lines[r]) == 2
+		){
 			continue;
 		}
 
@@ -1009,111 +794,54 @@ void sak::Check_unmarked_wrap(
 //   int x / vector<int> v / Foo *p / ns::Type v3  → 선언 (앞이 단어·닫는 꺾쇠·데코레이터)
 //
 // 빼는 자리 셋: ① 함수 기본설정·삭제·순수가상(`auto f() const` `= default;`) — 마지막 단어 앞이
-// 닫는 괄호라 술어가 저절로 비켜간다. ② 템플릿 기본 인자·함수 기본 매개변수 — 표현식 괄호 안이라
-// 아래 가드로 걸러진다. ③ C++20 `concept` — 규약이 아직 다루지 않는다.
+// 닫는 괄호라 술어가 저절로 비켜간다. ② 템플릿 기본 인자·함수 기본 매개변수 — 표현식 괄호(꺾쇠
+// 포함) 안이라 걸러진다. ③ C++20 `concept` — 규약이 아직 다루지 않는다. 데코레이터가 끼어 있으면
+// (`Foo *p`) 그 앞까지 본다 — 앞이 없으면 역참조다(`*p = y`). 2칸 마커가 있으면 그 행은 타입 표현이
+// 끝나는 행이라 여기 걸릴 일이 없다.
 void sak::Check_glued_declarator(
 	Lines const &cut_lines, std::vector<Adj_tok> const &toks,
 	std::vector<Bk_pair> const &pairs, std::vector<Angle_pair> const &angles,
 	std::vector<Violation> &out
 ){
-	int const  
-		n = static_cast<int>(toks.size()),
-		rows = static_cast<int>(cut_lines.size())
+	int const rows = static_cast<int>(cut_lines.size());
+	std::vector<char> const inner = Expr_inner_rows(rows, pairs, angles);
+
+	auto const  
+		typed_f
+		= [&toks](int const k)->bool{
+			return toks[k].cls == Adj_cls::word || toks[k].cls == Adj_cls::angle_close;
+		}
 	;
 
-	// 표현식 괄호(`(` `[` `[[` 와 꺾쇠)의 안쪽 — 함수 기본 매개변수와 템플릿 기본 인자가 사는
-	// 자리다. 중괄호는 다르다: 그 안에는 문장이 살기 때문에 변수 선언이 설 수 있다.
-	std::vector<char> inner(rows, 0);
-
-	for(Bk_pair const &p : pairs){
-		if(p.kind == '{'){
-			continue;
-		}
-
-		for(int r = p.o_row + 1; r < p.c_row && r < rows; ++r){
-			inner[r] = 1;
-		}
-	}
-
-	for(Angle_pair const &a : angles){
-		for(int r = a.o_row + 1; r < a.c_row && r < rows; ++r){
-			inner[r] = 1;
-		}
-	}
-
-	for(int i = 1; i < n; ++i){
-		Adj_tok const &eq = toks[i];
-
-		// 다음 행을 여는 `=` 인가 (그 행의 첫 토큰이고, 앞 토큰은 윗 행에 있다).
-		bool const  
-			leads_row
-			= eq.cls == Adj_cls::bidir && eq.text == "="
-			&& toks[i - 1].row == eq.row - 1
-		;
-
-		if(!leads_row){
-			continue;
-		}
-
-		int const r = toks[i - 1].row;
-
-		if(r < 0 || r >= rows || inner[r] != 0){
-			continue;
-		}
-
-		// 앞 행의 마지막 토큰(=선언 대상 후보)과 그 앞 토큰.
-		Adj_tok const &name = toks[i - 1];
+	for( int i = 2, n = static_cast<int>(toks.size()); i < n; ++i ){
+		Adj_tok const &eq = toks[i], &name = toks[i - 1], &lead = toks[i - 2];
+		int const r = name.row;
 
 		bool const  
-			same_row_prev
-			= i - 2 >= 0 && toks[i - 2].row == name.row
+			decl
+			= ( typed_f(i - 2) && lead.text != "concept" )
+			|| (
+				lead.cls == Adj_cls::unidir
+				&& (lead.text == "*" || lead.text == "&" || lead.text == "&&")
+				&& i >= 3 && toks[i - 3].row == r && typed_f(i - 3)
+			)
 		;
 
-		if(name.cls != Adj_cls::word || !same_row_prev){
-			continue;
-		}
-
-		Adj_tok const &lead = toks[i - 2];
-
-		// 데코레이터가 끼어 있으면(`Foo *p`) 그 앞까지 본다 — 앞이 없으면 역참조다(`*p = y`).
-		bool decl = false;
-
-		if(lead.cls == Adj_cls::word || lead.cls == Adj_cls::angle_close){
-			decl = lead.text != "concept";
-		}
-		else if(
-			lead.cls == Adj_cls::unidir
-			&& (lead.text == "*" || lead.text == "&" || lead.text == "&&")
+		if(
+			eq.cls == Adj_cls::bidir && eq.text == "=" && r == eq.row - 1
+			&& r >= 0 && r < rows && inner[r] == 0
+			&& name.cls == Adj_cls::word && lead.row == r && decl
+			&& cut_lines[r].size() >= 2 && Tail_spaces(cut_lines[r]) != 2
 		){
-			bool const  
-				typed_lead
-				= i - 3 >= 0 && toks[i - 3].row == name.row
-				&& (
-					toks[i - 3].cls == Adj_cls::word
-					|| toks[i - 3].cls == Adj_cls::angle_close
-				)
-			;
-
-			decl = typed_lead;
+			out.push_back(
+				{
+					name.row, name.col, "5.5",
+					"multi-line variable declaration: the declarator is glued to its type."
+					" Put the type alone on its line with the two-space marker, the declarator"
+					" one level deeper, and the closing ';' on its own line"
+				}
+			);
 		}
-
-		if(!decl || cut_lines[r].size() < 2){
-			continue;
-		}
-
-		// 2칸 마커가 있으면 이 행은 타입 표현이 끝나는 행이다 — 여기 걸릴 일이 없다.
-		if( Tail_spaces(cut_lines[r]) == 2 ){
-			continue;
-		}
-
-		out.push_back(
-			{
-				name.row, name.col, "5.5",
-				"multi-line variable declaration: the declarator is glued to its type."
-				" Put the type alone on its line with the two-space marker, the declarator"
-				" one level deeper, and the closing ';' on its own line"
-			}
-		);
 	}
 }
 
@@ -1121,207 +849,167 @@ void sak::Check_glued_declarator(
 // 링키지 블록)인지 — 그 안의 행들은 괄호의 이음줄이 아니라 문장들이라, 인접 문자열 리터럴의
 // 개행을 면허하는 "다중행 괄호 안"이 아니다. 판정이 서지 않는 여는 자리(중괄호 초기화 `Foo{`,
 // `]`·`>` 뒤 등)는 false 로 두어 보수적으로 면허한다(위양성 0 우선 — 거짓 음성 수용).
+// 파일 첫머리의 나체 블록과 `)` 뒤(함수·제어문·람다 본체)는 스코프다. `=`·`,`·`(`·`>`·`:`·`]` 등
+// 뒤는 초기화·표현식 문맥으로 보수 분류한다.
 auto sak::Brace_opens_statement_scope(Lines const &mask, Bk_pair const &p)->bool{
-	int r = p.o_row, c = p.o_col - 1;
-
-	if( !Prev_significant(mask, r, c) ){
-		return true; // 파일 첫머리의 나체 블록
-	}
-
-	char const ch = mask[r][c];
-
-	if(ch == ')'){
-		return true; // 함수·제어문·람다 본체
-	}
-
-	if( !is_word_char(ch) ){
-		return false; // `=`·`,`·`(`·`>`·`:`·`]` 등 — 초기화·표현식 문맥으로 보수 분류
-	}
-
-	std::string const w = Word_ending_at(mask[r], c);
-	int const s = c - static_cast<int>(w.size());
-
-	bool const  
-		scope_kw
-		= w == "do" || w == "else" || w == "try" || w == "namespace" || w == "extern"
-		|| w == "struct" || w == "class" || w == "union" || w == "enum"
-	;
-
-	if(scope_kw){
+	if( int r = p.o_row, c = p.o_col - 1; !Prev_significant(mask, r, c) || mask[r][c] == ')' ){
 		return true;
 	}
+	else if( !is_word_char(mask[r][c]) ){
+		return false;
+	}
+	else{
+		std::string const w = Word_ending_at(mask[r], c);
 
-	std::string const before = Word_before(mask, r, s + 1);
+		auto const  
+			tag_f
+			= [](std::string const &x)->bool{
+				return
+					x == "struct" || x == "class" || x == "union" || x == "enum"
+					|| x == "namespace"
+				;
+			}
+		;
 
-	return
-		before == "struct" || before == "class" || before == "union" || before == "enum"
-		|| before == "namespace"
-	;
+		return
+			tag_f(w) || w == "do" || w == "else" || w == "try" || w == "extern"
+			|| tag_f(  Word_before( mask, r, c - static_cast<int>(w.size()) + 1 )  )
+		;
+	}
 }
 
 // §9.1 인접 문자열 리터럴 — 두 리터럴 사이의 개행은 다중행 괄호 안에서만 허용된다.
 // 토큰 스트림에서 연속한 두 일반 문자열 리터럴이 정확히 한 행 차이로 이어질 때, 이 자리를
 // 엄격히 포함하는 표현 괄호(`(`·`[`·`[[`·꺾쇠·초기화류 `{`)가 하나도 없으면 위반. 문장 스코프의
 // `{`(Brace_opens_statement_scope)는 면허가 아니다. 낫괄호(『)는 pairs 에 없으므로, 문장
-// 머리까지 거슬러 올라 그 흔적 — 여는 키워드(return 등)·변수 선언문의 2칸 마커 — 이 보이면
-// 보수적으로 침묵한다. 원시 문자열·문자 리터럴·사이에 주석·공행이 낀 자리도 침묵(sak_coverage).
-// 접합 자리의 우선순위는 Prio::str_adj(§6.1 ◆) — §9.2 경쟁 통합은 커버리지 밖.
+// 머리까지 거슬러 올라(최대 400 토큰) 그 흔적 — 여는 키워드(return 등)·변수 선언문의 2칸 마커 —
+// 이 보이면 보수적으로 침묵한다. 원시 문자열·문자 리터럴·사이에 주석·공행이 낀 자리도
+// 침묵(sak_coverage). 접합 자리의 우선순위는 Prio::str_adj(§6.1 ◆) — §9.2 경쟁 통합은 커버리지 밖.
 void sak::Check_string_splice_newline(
 	Lines const &mask, Lines const &cut_lines, Seg_lines const &segs,
 	std::vector<Adj_tok> const &toks, std::vector<Bk_pair> const &pairs,
 	std::vector<Angle_pair> const &angles, std::vector<Violation> &out
 ){
+	int const seg_rows = static_cast<int>(segs.size());
+
 	auto const  
-		is_plain_string
-		= [&segs](int const row, int const col)->bool{
-			if( row >= static_cast<int>(segs.size()) ){
+		plain_string_f
+		= [&segs, seg_rows](int const row, int const col)->bool{
+			if(row >= seg_rows){
 				return false;
 			}
 
-			for(Segment const &s : segs[row]){
-				if(s.col == col){
-					return s.kind == Seg_kind::string_lit;
-				}
-			}
+			auto const  
+				s
+				= std::find_if(
+					segs[row].cbegin(), segs[row].cend(),
+					[col](Segment const &x)->bool{ return x.col == col; }
+				)
+			;
 
-			return false;
+			return s != segs[row].cend() && s->kind == Seg_kind::string_lit;
 		}
 	;
 
 	auto const  
-		has_comment
-		= [&segs](int const row, int const col, bool const after)->bool{
-			if( row >= static_cast<int>(segs.size()) ){
-				return false;
-			}
-
-			for(Segment const &s : segs[row]){
-				if( s.kind == Seg_kind::comment && (after ? s.col > col : s.col < col) ){
-					return true;
-				}
-			}
-
-			return false;
+		comment_f
+		= [&segs, seg_rows](int const row, int const col, bool const after)->bool{
+			return
+				row < seg_rows
+				&& std::any_of(
+					segs[row].cbegin(), segs[row].cend(),
+					[col, after](Segment const &s)->bool{
+						return s.kind == Seg_kind::comment && (after ? s.col > col : s.col < col);
+					}
+				)
+			;
 		}
 	;
 
-	auto const  
-		has_marker_tail
-		= [&cut_lines](int const row)->bool{
-			if( row < 0 || row >= static_cast<int>(cut_lines.size()) ){
-				return false;
+	for( int i = 0, n = static_cast<int>(toks.size()); i + 1 < n; ++i ){
+		Adj_tok const &a = toks[i], &b = toks[i + 1];
+
+		auto const  
+			encloses_f
+			= [&a, &b](int const o_row, int const o_col, int const c_row, int const c_col)->bool{
+				return
+					std::tie(o_row, o_col) < std::tie(a.row, a.col)
+					&& std::make_tuple(c_row, c_col) > std::make_tuple(b.row, b.col + b.len - 1)
+				;
 			}
-
-			return Tail_spaces(cut_lines[row]) == 2;
-		}
-	;
-
-	int const n = static_cast<int>(toks.size());
-
-	for(int i = 0; i + 1 < n; ++i){
-		Adj_tok const &a = toks[i];
-		Adj_tok const &b = toks[i + 1];
-
-		bool const  
-			splice
-			= a.cls == Adj_cls::lit && b.cls == Adj_cls::lit && b.row == a.row + 1
-			&& is_plain_string(a.row, a.col) && is_plain_string(b.row, b.col)
-			&& !has_comment(a.row, a.col, true) && !has_comment(b.row, b.col, false)
 		;
 
-		if(!splice){
+		if(
+			a.cls != Adj_cls::lit || b.cls != Adj_cls::lit || b.row != a.row + 1
+			|| !plain_string_f(a.row, a.col) || !plain_string_f(b.row, b.col)
+			|| comment_f(a.row, a.col, true) || comment_f(b.row, b.col, false)
+		){
 			continue;
 		}
 
-		bool licensed = false;
-
-		for(Bk_pair const &p : pairs){
-			bool const  
-				contains
-				= ( p.o_row < a.row || (p.o_row == a.row && p.o_col < a.col) )
-				&& ( p.c_row > b.row || (p.c_row == b.row && p.c_col > b.col + b.len - 1) )
-			;
-
-			if(  contains && ( p.kind != '{' || !Brace_opens_statement_scope(mask, p) )  ){
-				licensed = true;
-
-				break;
-			}
-		}
-
-		for(Angle_pair const &g : angles){
-			if(licensed){
-				break;
-			}
-
-			bool const  
-				contains
-				= ( g.o_row < a.row || (g.o_row == a.row && g.o_col < a.col) )
-				&& ( g.c_row > b.row || (g.c_row == b.row && g.c_col > b.col + b.len - 1) )
-			;
-
-			if(contains){
-				licensed = true;
-			}
-		}
+		bool const  
+			licensed
+			= std::any_of(
+				pairs.cbegin(), pairs.cend(),
+				[&](Bk_pair const &p)->bool{
+					return
+						encloses_f(p.o_row, p.o_col, p.c_row, p.c_col)
+						&& ( p.kind != '{' || !Brace_opens_statement_scope(mask, p) )
+					;
+				}
+			)
+			|| std::any_of(
+				angles.cbegin(), angles.cend(),
+				[&encloses_f](Angle_pair const &g)->bool{
+					return encloses_f(g.o_row, g.o_col, g.c_row, g.c_col);
+				}
+			)
+		;
 
 		if(licensed){
 			continue;
 		}
 
-		// 문장 머리까지 거슬러 낫괄호의 흔적을 찾는다 — 있으면 침묵(『 는 pairs 밖이다).
 		bool virtual_trace = false;
 		int stmt_lo = a.row;
 
-		for(int j = i - 1; j >= 0 && i - j < 400; --j){
+		for(int j = i - 1; j >= 0 && i - j < 400 && !virtual_trace; --j){
 			Adj_tok const &t = toks[j];
 
-			bool const  
-				boundary
-				= t.cls == Adj_cls::semi
+			if(
+				t.cls == Adj_cls::semi
 				|| (
 					(t.cls == Adj_cls::open_b || t.cls == Adj_cls::close_b)
 					&& (t.text == "{" || t.text == "}")
 				)
-			;
-
-			if(boundary){
+			){
 				break;
 			}
 
 			stmt_lo = t.row;
 
-			bool const  
-				opener
-				= t.cls == Adj_cls::word
-				&& (
-					t.text == "return" || t.text == "throw" || t.text == "using"
-					|| t.text == "case" || t.text == "co_return" || t.text == "co_yield"
-				)
-			;
-
-			if(opener){
-				virtual_trace = true;
-
-				break;
-			}
+			virtual_trace
+			= t.cls == Adj_cls::word
+			&& (
+				t.text == "return" || t.text == "throw" || t.text == "using"
+				|| t.text == "case" || t.text == "co_return" || t.text == "co_yield"
+			);
 		}
 
 		for(int r = stmt_lo; !virtual_trace && r <= a.row; ++r){
-			virtual_trace = has_marker_tail(r);
+			virtual_trace
+			= r >= 0 && r < static_cast<int>(cut_lines.size()) && Tail_spaces(cut_lines[r]) == 2;
 		}
 
-		if(virtual_trace){
-			continue;
+		if(!virtual_trace){
+			out.push_back(
+				{
+					b.row, b.col, "9.1",
+					"adjacent string literals: the newline between them is allowed only"
+					" inside a multi-line bracket — wrap them in parentheses"
+				}
+			);
 		}
-
-		out.push_back(
-			{
-				b.row, b.col, "9.1",
-				"adjacent string literals: the newline between them is allowed only"
-				" inside a multi-line bracket — wrap them in parentheses"
-			}
-		);
 	}
 }
 
@@ -1331,9 +1019,7 @@ void sak::Check_string_splice_newline(
 void sak::Check_brace_paren_newline(
 	Lines const &lines, Lines const &mask, std::vector<Violation> &out
 ){
-	int const rows = static_cast<int>(mask.size());
-
-	for(int r = 0; r < rows; ++r){
+	for( int r = 0, rows = static_cast<int>(mask.size()); r < rows; ++r ){
 		int const l = Last_significant_col(mask[r]);
 
 		if(l < 0 || mask[r][l] != '}'){
@@ -1342,61 +1028,37 @@ void sak::Check_brace_paren_newline(
 
 		bool crossed = false;
 		int const nr = Next_code_row_over_blanks(lines, mask, r, crossed);
+		int const nc = nr < 0 ? -1 : First_significant_col(mask[nr]);
 
-		if(nr < 0){
+		if(
+			nc < 0 || (mask[nr][nc] != '(' && mask[nr][nc] != '[')
+			|| mask[nr].compare(nc, 2, "[[") == 0
+		){
 			continue;
 		}
 
-		int const nc = First_significant_col(mask[nr]);
-
-		if(nc < 0){
-			continue;
-		}
-
-		char const ch = mask[nr][nc];
-
-		bool const  
-			cand
-			= ch == '('
-			|| (
-				ch == '['
-				&& ( nc + 1 >= static_cast<int>(mask[nr].size()) || mask[nr][nc + 1] != '[' )
-			)
-		;
-
-		if(!cand){
-			continue;
-		}
-
-		Violation  
-			v{
+		out.push_back(
+			{
 				nr, nc, "9.3",
-				std::string("newline between '}' and '") + ch
-				+ "': a call attachment (IIFE) or a new statement? notation cannot settle this"
+				std::string("newline between '}' and '") + mask[nr][nc]
+				+ "': a call attachment (IIFE) or a new statement? notation cannot settle this",
+				Fix_kind::none, 0, 0, V_cat::suspect
 			}
-		;
-
-		v.cat = V_cat::suspect;
-		out.push_back(v);
+		);
 	}
 }
 
 // 충돌 사각 — 확정 위반이 아니라 용의로 지목해 사람의 판정에 넘긴다.
 void sak::Check_suspects(std::vector<Adj_tok> const &toks, std::vector<Violation> &out){
 	for(Adj_tok const &t : toks){
-		if(!t.suspect){
-			continue;
+		if(t.suspect){
+			out.push_back(
+				{
+					t.row, t.col, "8.4",
+					"'" + t.text + "': notation cannot settle this — declaration or operator?",
+					Fix_kind::none, 0, 0, V_cat::suspect
+				}
+			);
 		}
-
-		Violation  
-			v{
-				t.row, t.col, "8.4",
-				"'" + t.text + "': notation cannot settle this — declaration or operator?"
-			}
-		;
-
-		v.cat = V_cat::suspect;
-		out.push_back(v);
 	}
 }
-

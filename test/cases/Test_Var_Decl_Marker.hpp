@@ -10,4 +10,3 @@
 namespace sakt{
 	H2U_HOW2USE_CLASS(Test_, Var_Decl_Marker, /**/);
 }
-
