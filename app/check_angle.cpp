@@ -7,11 +7,20 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iterator>
+#include <numeric>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace sak{
+	static auto Angle_list_open(Lines const &mask, bool const tmpl, int &row, int &col)->bool;
+	static void Skip_past_bracket(Lines const &mask, int &row, int &col);
+	static auto Angles_opened_at(Lines const &mask, int row, int col)->std::vector<Angle_pair>;
 	static auto Is_closer_signal(Lines const &mask, int const row, int const col)->bool;
+	static auto Is_anchored_closer(Lines const &mask, int const row, int const col)->bool;
+	static auto Angles_closed_at(Lines const &mask, int row, int col)->std::vector<Angle_pair>;
 
 	static auto Glued_declarator_tail(
 		std::string const &m, int const from, bool const decor_head
@@ -29,52 +38,177 @@ void sak::Check_angle_blank_line(
 // Angle_pair 벡터를 위치 기준으로 정렬해 완전히 동일한 중복 쌍을 제거한다(여러 매처의
 // 결과를 병합할 때·중첩 template 안 static_cast 가 두 번 잡히는 자리를 정리).
 void sak::Dedup_angles(std::vector<Angle_pair> &v){
+	auto const  
+		key_f
+		= [](Angle_pair const &a)->std::tuple<int const &, int const &, int const &, int const &>{
+			return std::tie(a.o_row, a.o_col, a.c_row, a.c_col);
+		}
+	;
+
 	std::sort(
 		v.begin(), v.end(),
-		[](Angle_pair const &a, Angle_pair const &b)->bool{
-			if(a.o_row != b.o_row){
-				return a.o_row < b.o_row;
-			}
-
-			if(a.o_col != b.o_col){
-				return a.o_col < b.o_col;
-			}
-
-			if(a.c_row != b.c_row){
-				return a.c_row < b.c_row;
-			}
-
-			return a.c_col < b.c_col;
-		}
+		[&key_f](Angle_pair const &a, Angle_pair const &b)->bool{ return key_f(a) < key_f(b); }
 	);
 
 	v.erase(
 		std::unique(
 			v.begin(), v.end(),
-			[](Angle_pair const &a, Angle_pair const &b)->bool{
-				return
-					a.o_row == b.o_row && a.o_col == b.o_col
-					&& a.c_row == b.c_row && a.c_col == b.c_col
-				;
-			}
+			[&key_f](Angle_pair const &a, Angle_pair const &b)->bool{ return key_f(a) == key_f(b); }
 		),
 		v.end()
 	);
 }
 
-// template/static_cast/dynamic_cast/const_cast/reinterpret_cast 뒤 `<` 부터 짝 `>` 를
-// depth 추적으로 찾는다. `>>` 는 두 개의 close 이벤트로 분해해 각각 pair 를 방출.
-// `(...)` `[...]` 내부는 통째로 skip (내부 표현식에서 나체 `<`/`>` 는 안전).
+// 앵커 뒤에서 꺾쇠 목록을 여는 첫 `<` 를 찾는다. `template` 은 식별자·`::`·개행을 건너뛸 수
+// 있고(`obj.template get<T>()`, `template class Foo<T>;`), `*_cast` 는 같은 행의 공백만 건넌다.
+// `<=` `<<` `<=>` 와 빈 `<>`(§5.1)는 목록을 열지 않는다.
+auto sak::Angle_list_open(Lines const &mask, bool const tmpl, int &row, int &col)->bool{
+	auto const  
+		lists_f
+		= [&mask, &row, &col]()->bool{
+			std::string const &m = mask[row];
+
+			return
+				m[col] == '<'
+				&& (
+					col + 1 >= static_cast<int>(m.size())
+					|| std::string_view("=<>").find(m[col + 1]) == std::string_view::npos
+				)
+			;
+		}
+	;
+
+	if(!tmpl){
+		std::size_t const p = mask[row].find_first_not_of(" \t@", col);
+
+		col = static_cast<int>(p);
+
+		return p != std::string::npos && lists_f();
+	}
+
+	for( int const last = static_cast<int>(mask.size()) - 1; Next_code(mask, last, row, col); ){
+		std::string const &m = mask[row];
+
+		if(m[col] == '<'){
+			return lists_f();
+		}
+
+		if( is_word_char(m[col]) ){
+			col
+			= static_cast<int>(
+				std::find_if_not(m.cbegin() + col, m.cend(), is_word_char) - m.cbegin()
+			);
+		}
+		else if( m.compare(col, 2, "::") == 0 ){
+			col += 2;
+		}
+		else{
+			return false;
+		}
+	}
+
+	return false;
+}
+
+// (row,col) 의 `(` 또는 `[` 에서 짝 닫는 괄호 바로 뒤로 옮긴다. 짝이 없으면 row 가 행 수에 닿는다.
+void sak::Skip_past_bracket(Lines const &mask, int &row, int &col){
+	char const open = mask[row][col], close = open == '(' ? ')' : ']';
+
+	for( int depth = 0, rows = static_cast<int>(mask.size()); row < rows; ++row, col = 0 ){
+		for( std::string const &m = mask[row]; col < static_cast<int>(m.size()); ++col ){
+			if(m[col] == open){
+				++depth;
+			}
+			else if(m[col] == close && --depth == 0){
+				++col;
+
+				return;
+			}
+		}
+	}
+}
+
+// (row,col) 의 여는 `<` 부터 짝 `>` 를 depth 추적으로 찾아 쌍들을 낸다. `>>` 는 두 개의 닫힘으로
+// 분해한다. `(...)` `[...]` 내부는 통째로 건너뛴다(내부 표현식의 나체 `<`/`>` 는 안전). 문장 경계
+// (`;`·`{`)나 파일 끝에 닿으면 빈 결과.
+auto sak::Angles_opened_at(Lines const &mask, int row, int col)->std::vector<Angle_pair>{
+	struct Pos{ int r, c; };
+
+	std::vector<Pos> opens(1, { row, col });
+	std::vector<Angle_pair> out;
+
+	auto const  
+		close_f
+		= [&opens, &out, &row](int const c){
+			out.push_back({ opens.back().r, opens.back().c, row, c });
+			opens.pop_back();
+		}
+	;
+
+	for(++col; !opens.empty();){
+		if( row >= static_cast<int>(mask.size()) ){
+			return{};
+		}
+
+		std::string const &m = mask[row];
+
+		if( col >= static_cast<int>(m.size()) ){
+			++row;
+			col = 0;
+
+			continue;
+		}
+
+		if(m[col] == '(' || m[col] == '['){
+			Skip_past_bracket(mask, row, col);
+
+			continue;
+		}
+
+		if( m.compare(col, 3, "<=>") == 0 ){
+			col += 3;
+		}
+		else if( m.compare(col, 2, "<=") == 0 || m.compare(col, 2, "<<") == 0 ){
+			col += 2;
+		}
+		else if( m.compare(col, 2, ">=") == 0 ){
+			close_f(col);
+			col += 2;
+		}
+		else if( m.compare(col, 2, ">>") == 0 ){
+			if(opens.size() < 2){
+				return{};
+			}
+
+			close_f(col);
+			close_f(col + 1);
+			col += 2;
+		}
+		else if(m[col] == '<'){
+			opens.push_back({ row, col++ });
+		}
+		else if(m[col] == '>'){
+			close_f(col++);
+		}
+		else if(m[col] == ';' || m[col] == '{'){
+			return{};
+		}
+		else{
+			++col;
+		}
+	}
+
+	return out;
+}
+
+// template/static_cast/dynamic_cast/const_cast/reinterpret_cast 뒤 `<` 부터 짝 `>` 를 찾는다.
 auto sak::Match_template_cast_angles(Lines const &mask)->std::vector<Angle_pair>{
 	std::vector<Angle_pair> out;
-	int const rows = static_cast<int>(mask.size());
 
-	for(int r = 0; r < rows; ++r){
+	for( int r = 0, rows = static_cast<int>(mask.size()); r < rows; ++r ){
 		std::string const &m = mask[r];
-		int const n = static_cast<int>(m.size());
-		int c = 0;
 
-		while(c < n){
+		for( int c = 0, n = static_cast<int>(m.size()); c < n; ){
 			if( !Word_starts_at(m, c) ){
 				++c;
 
@@ -82,252 +216,24 @@ auto sak::Match_template_cast_angles(Lines const &mask)->std::vector<Angle_pair>
 			}
 
 			std::string const w = Word_at(m, c);
-			int const e = c + static_cast<int>(w.size());
+			bool const tmpl = w == "template";
+
+			c += static_cast<int>(w.size());
 
 			bool const  
-				is_anchor
-				= w == "template" || w == "static_cast"
-				|| w == "dynamic_cast" || w == "const_cast" || w == "reinterpret_cast"
+				cast
+				= w == "static_cast" || w == "dynamic_cast"
+				|| w == "const_cast" || w == "reinterpret_cast"
 			;
 
-			if(!is_anchor){
-				c = e;
+			if( int o_r = r, o_c = c; (tmpl || cast) && Angle_list_open(mask, tmpl, o_r, o_c) ){
+				std::vector<Angle_pair> const a = Angles_opened_at(mask, o_r, o_c);
 
-				continue;
+				out.insert(out.end(), a.cbegin(), a.cend());
 			}
-
-			// 앵커 뒤에서 첫 여는 `<` 를 찾는다.
-			//  - `template` 은 뒤에 식별자·::·keyword·개행이 낄 수 있음(예: `obj.template
-			//    get<T>()`, `template class Foo<T>;`, `template\n<...>`). 문장 경계
-			//    (`;`/`{`/`}`) 나 예상 밖 기호를 만나면 abort.
-			//  - `*_cast` 는 문법상 공백만 skip 후 즉시 `<` 여야 함.
-			int p_r = r;
-			int p_c = e;
-			bool found_open = false;
-
-			if(w == "template"){
-				while(true){
-					if(p_r >= rows){
-						break;
-					}
-
-					std::string const &row_m = mask[p_r];
-					int const row_n = static_cast<int>(row_m.size());
-
-					if(p_c >= row_n){
-						++p_r;
-						p_c = 0;
-
-						continue;
-					}
-
-					char const ch = row_m[p_c];
-
-					if(ch == ' ' || ch == '\t' || ch == '@'){
-						++p_c;
-
-						continue;
-					}
-
-					if(ch == '<'){
-						found_open = true;
-
-						break;
-					}
-
-					if( is_word_char(ch) ){
-						while( p_c < row_n && is_word_char(row_m[p_c]) ){
-							++p_c;
-						}
-
-						continue;
-					}
-
-					if(ch == ':' && p_c + 1 < row_n && row_m[p_c + 1] == ':'){
-						p_c += 2;
-
-						continue;
-					}
-
-					break;
-				}
-			}
-			else{
-				while( p_c < n && (m[p_c] == ' ' || m[p_c] == '\t' || m[p_c] == '@') ){
-					++p_c;
-				}
-
-				if(p_c < n && m[p_c] == '<'){
-					found_open = true;
-				}
-			}
-
-			if(!found_open){
-				c = e;
-
-				continue;
-			}
-
-			std::string const &m_at_open = mask[p_r];
-			int const n_at_open = static_cast<int>(m_at_open.size());
-
-			// `<=` `<<` `<=>` 는 template 시작 아님 → skip.
-			if(
-				p_c + 1 < n_at_open
-				&& (m_at_open[p_c + 1] == '=' || m_at_open[p_c + 1] == '<')
-			){
-				c = e;
-
-				continue;
-			}
-
-			// 빈 `<>` (§5.1 — 내용 없는 괄호는 괄호 표현 아님).
-			if(p_c + 1 < n_at_open && m_at_open[p_c + 1] == '>'){
-				c = e;
-
-				continue;
-			}
-
-			// depth 추적 시작. 열린 위치 스택.
-			struct Open_pos{ int r, c; };
-
-			std::vector<Open_pos> open_stack;
-			open_stack.push_back({ p_r, p_c });
-
-			int scan_r = p_r;
-			int scan_c = p_c + 1;
-			bool aborted = false;
-			std::vector<Angle_pair> local;
-
-			while(!open_stack.empty() && !aborted){
-				if(scan_r >= rows){
-					aborted = true;
-
-					break;
-				}
-
-				std::string const &sm = mask[scan_r];
-				int const sn = static_cast<int>(sm.size());
-
-				if(scan_c >= sn){
-					++scan_r;
-					scan_c = 0;
-
-					continue;
-				}
-
-				char const ch = sm[scan_c];
-
-				if(ch == '(' || ch == '['){
-					char const close_ch = ch == '(' ? ')' : ']';
-					int inner = 1;
-					++scan_c;
-
-					while(inner > 0 && scan_r < rows){
-						if( scan_c >= static_cast<int>(mask[scan_r].size()) ){
-							++scan_r;
-							scan_c = 0;
-
-							continue;
-						}
-
-						char const cc = mask[scan_r][scan_c];
-
-						if(cc == ch){
-							++inner;
-						}
-						else if(cc == close_ch){
-							--inner;
-						}
-
-						++scan_c;
-					}
-
-					continue;
-				}
-
-				if(
-					ch == '<' && scan_c + 2 < sn
-					&& sm[scan_c + 1] == '=' && sm[scan_c + 2] == '>'
-				){
-					scan_c += 3;
-
-					continue;
-				}
-
-				if(scan_c + 1 < sn){
-					char const nx = sm[scan_c + 1];
-
-					if( ch == '<' && (nx == '=' || nx == '<') ){
-						scan_c += 2;
-
-						continue;
-					}
-
-					if(ch == '>' && nx == '='){
-						Open_pos const op = open_stack.back();
-						open_stack.pop_back();
-						local.push_back({ op.r, op.c, scan_r, scan_c });
-						scan_c += 2;
-
-						continue;
-					}
-
-					if(ch == '>' && nx == '>'){
-						if(open_stack.size() < 2){
-							aborted = true;
-
-							break;
-						}
-
-						Open_pos const op1 = open_stack.back();
-						open_stack.pop_back();
-						local.push_back({ op1.r, op1.c, scan_r, scan_c });
-						Open_pos const op2 = open_stack.back();
-						open_stack.pop_back();
-						local.push_back({ op2.r, op2.c, scan_r, scan_c + 1 });
-						scan_c += 2;
-
-						continue;
-					}
-				}
-
-				if(ch == '<'){
-					open_stack.push_back({ scan_r, scan_c });
-					++scan_c;
-
-					continue;
-				}
-
-				if(ch == '>'){
-					Open_pos const op = open_stack.back();
-					open_stack.pop_back();
-					local.push_back({ op.r, op.c, scan_r, scan_c });
-					++scan_c;
-
-					continue;
-				}
-
-				if(ch == ';' || ch == '{'){
-					aborted = true;
-
-					break;
-				}
-
-				++scan_c;
-			}
-
-			if(!aborted && open_stack.empty()){
-				for(Angle_pair const &a : local){
-					out.push_back(a);
-				}
-			}
-
-			c = e;
 		}
 	}
 
-	// 중복 제거 (중첩 template 안의 static_cast 등이 두 번 잡히는 자리 처리).
 	Dedup_angles(out);
 
 	return out;
@@ -335,223 +241,105 @@ auto sak::Match_template_cast_angles(Lines const &mask)->std::vector<Angle_pair>
 
 // `>` 뒤 첫 의미 토큰이 "표현식을 시작할 수 없는 토큰"(닫힘 신호)인지 판정한다. 이런
 // 자리의 `>` 는 이항 비교/시프트일 수 없어 닫는 꺾쇠로 확정된다((col) 은 그 토큰의 시작).
+// 1문자 신호는 구조 토큰과 단항형 없는 연산자, 2문자 신호는 둘째 문자로 단항형·`::`·리터럴·
+// fold 를 갈라내며, 키워드 신호는 정확한 단어 경계로 본다.
 auto sak::Is_closer_signal(Lines const &mask, int const row, int const col)->bool{
 	std::string const &m = mask[row];
-	int const n = static_cast<int>(m.size());
-	char const c0 = m[col];
-	char const c1 = col + 1 < n ? m[col + 1] : '\0';
+	char const c0 = m[col], c1 = col + 1 < static_cast<int>(m.size()) ? m[col + 1] : '\0';
+	std::string const w = Word_starts_at(m, col) ? Word_at(m, col) : "";
 
-	// 1문자 신호 — 구조 토큰과 단항형 없는 연산자(복합·중복형은 첫 문자로 포섭).
-	if( std::string("{;,)]}?/%|^=").find(c0) != std::string::npos ){
-		return true;
-	}
-
-	// 2문자 신호 — 둘째 문자로 단항형·`::`·리터럴·fold 를 갈라낸다.
-	if(c0 == ':'){
-		return c1 != ':';  // `::` 은 표현식 시작 가능 → 배제
-	}
-
-	if(c0 == '&'){
-		return c1 == '&';  // `&&` 만 (단독 `&` 는 주소 연산자)
-	}
-
-	if(c0 == '!'){
-		return c1 == '=';  // `!=` 만 (단독 `!` 는 논리 부정)
-	}
-
-	if(c0 == '+' || c0 == '*'){
-		return c1 == '=';  // `+=` `*=` 만 (단독 `+` `*` 는 단항형)
-	}
-
-	if(c0 == '-'){
-		return c1 == '=' || c1 == '>';  // `-=` `->` (`->*` 자동 포섭)
-	}
-
-	if(c0 == '.'){
-		// `.`+숫자는 부동리터럴(`a > .5`), `..`(→`...`)은 fold — 둘 다 표현식 시작.
-		unsigned char const u1 = static_cast<unsigned char>(c1);
-
-		return c1 != '.' && !std::isdigit(u1);
-	}
-
-	// 키워드 신호 — 정확 단어 경계(`const_cast`·`static_cast` 등 접두 오인 방지).
-	if( Word_starts_at(m, col) ){
-		std::string const w = Word_at(m, col);
-
-		return
-			w == "const" || w == "constexpr"
-			|| w == "volatile" || w == "static"
-		;
-	}
-
-	return false;
+	return
+		std::string_view("{;,)]}?/%|^=").find(c0) != std::string_view::npos
+		|| (c0 == ':' && c1 != ':') || (c0 == '&' && c1 == '&') || (c0 == '!' && c1 == '=')
+		|| ( (c0 == '+' || c0 == '*') && c1 == '=' ) || ( c0 == '-' && (c1 == '=' || c1 == '>') )
+		|| (  c0 == '.' && c1 != '.' && !std::isdigit( static_cast<unsigned char>(c1) )  )
+		|| w == "const" || w == "constexpr" || w == "volatile" || w == "static"
+	;
 }
 
-// 닫힘 신호로 앵커되는 꺾쇠. `>` 뒤 첫 의미 토큰이 닫힘 신호(Is_closer_signal)면 그 `>`
-// 를 닫는 꺾쇠로 확정하고 역방향으로 짝 `<` 를 찾아 쌍(중첩 포함)을 방출한다. `template`/
-// `*_cast` 앵커의 보완재로, 인스턴스화·상속·후행반환·brace-init·특수화·변수 템플릿을 커버.
+// (row,col) 의 `>` 가 닫힘 신호에 앵커된 닫는 꺾쇠 후보인가 — `>=`·`>>` 런 중간, `->`·`<=>`
+// 조각, `operator>`·`operator>>` 이름은 후보가 아니다.
+auto sak::Is_anchored_closer(Lines const &mask, int const row, int const col)->bool{
+	std::string const &m = mask[row];
+
+	int const  
+		run = static_cast<int>( m.find_last_not_of('>', col) + 1 ),
+		last = static_cast<int>(mask.size()) - 1
+	;
+
+	int r = row, c = col + 1;
+
+	return
+		m[col] == '>' && m[col + 1] != '=' && m[col + 1] != '>'
+		&& ( col == 0 || (m[col - 1] != '-' && m[col - 1] != '=') )
+		&& Word_before(mask, row, run) != "operator"
+		&& Next_code(mask, last, r, c) && Is_closer_signal(mask, r, c)
+	;
+}
+
+// 닫는 꺾쇠 후보 `>` 에서 역방향으로 짝 `<` 를 찾아 쌍(중첩 포함)을 낸다. 짝 없는 여는 괄호·
+// 문장 경계·나체 `<<` 에 닿으면 빈 결과.
+auto sak::Angles_closed_at(Lines const &mask, int row, int col)->std::vector<Angle_pair>{
+	struct Pos{ int r, c; };
+
+	std::vector<Pos> closes(1, { row, col });
+	std::vector<Angle_pair> out;
+
+	for(--col; !closes.empty(); --col){
+		if(col < 0){
+			if(--row < 0){
+				return{};
+			}
+
+			col = static_cast<int>(mask[row].size());
+
+			continue;
+		}
+
+		std::string const &m = mask[row];
+		char const ch = m[col];
+
+		if(ch == ')' || ch == ']'){
+			if( !Match_bracket_back(mask, ch == ')' ? '(' : '[', ch, row, col) ){
+				return{};
+			}
+		}
+		else if( std::string_view("([{};").find(ch) != std::string_view::npos ){
+			return{};
+		}
+		else if( ch == '>' && col >= 2 && m.compare(col - 2, 2, "<=") == 0 ){
+			col -= 2;
+		}
+		else if(ch == '>' && col > 0 && m[col - 1] == '-'){
+			--col;
+		}
+		else if(ch == '>'){
+			closes.push_back({ row, col });
+		}
+		else if( ch == '<' && Word_before(mask, row, col) != "operator" ){
+			if(col > 0 && m[col - 1] == '<'){
+				return{};
+			}
+
+			out.push_back({ row, col, closes.back().r, closes.back().c });
+			closes.pop_back();
+		}
+	}
+
+	return out;
+}
+
+// 닫힘 신호로 앵커되는 꺾쇠 — `template`/`*_cast` 앵커의 보완재로, 인스턴스화·상속·후행반환·
+// brace-init·특수화·변수 템플릿을 커버.
 auto sak::Match_closer_anchored_angles(Lines const &mask)->std::vector<Angle_pair>{
 	std::vector<Angle_pair> out;
-	int const rows = static_cast<int>(mask.size());
 
-	for(int r = 0; r < rows; ++r){
-		std::string const &m = mask[r];
-		int const n = static_cast<int>(m.size());
+	for( int r = 0, rows = static_cast<int>(mask.size()); r < rows; ++r ){
+		for( int c = 0, n = static_cast<int>(mask[r].size()); c < n; ++c ){
+			if( Is_anchored_closer(mask, r, c) ){
+				std::vector<Angle_pair> const a = Angles_closed_at(mask, r, c);
 
-		for(int c = 0; c < n; ++c){
-			if(m[c] != '>'){
-				continue;
-			}
-
-			// 후보 `>` 자체 제외 — `>=`·`>>` 런 중간, `->`·`<=>` 조각.
-			if( c + 1 < n && (m[c + 1] == '=' || m[c + 1] == '>') ){
-				continue;
-			}
-
-			if( c > 0 && (m[c - 1] == '-' || m[c - 1] == '=') ){
-				continue;
-			}
-
-			// operator>·operator>> 이름의 `>` 제외 — `>` 런을 건너 직전 단어 확인.
-			int w = c;
-
-			while(w > 0 && m[w - 1] == '>'){
-				--w;
-			}
-
-			if( Word_before(mask, r, w) == "operator" ){
-				continue;
-			}
-
-			// `>` 다음 첫 의미 토큰이 닫힘 신호인지.
-			int sr = r;
-			int sc = c + 1;
-
-			if( !Next_code(mask, rows - 1, sr, sc) ){
-				continue;
-			}
-
-			if( !Is_closer_signal(mask, sr, sc) ){
-				continue;
-			}
-
-			// 역방향 열거 — 후보 `>` 를 pending-close 스택에 넣고 왼쪽으로 짝 `<` 를 찾는다.
-			struct Close_pos{ int r, c; };
-
-			std::vector<Close_pos> close_stack;
-			std::vector<Angle_pair> local;
-			close_stack.push_back({ r, c });
-
-			int br = r;
-			int bc = c - 1;
-			bool aborted = false;
-
-			while(!close_stack.empty() && !aborted){
-				if(br < 0){
-					aborted = true;
-
-					break;
-				}
-
-				if(bc < 0){
-					--br;
-
-					if(br < 0){
-						aborted = true;
-
-						break;
-					}
-
-					bc = static_cast<int>(mask[br].size()) - 1;
-
-					continue;
-				}
-
-				char const ch = mask[br][bc];
-
-				if(ch == ' ' || ch == '\t' || ch == '@'){
-					--bc;
-
-					continue;
-				}
-
-				if(ch == ')' || ch == ']'){
-					char const op = ch == ')' ? '(' : '[';
-
-					if( !Match_bracket_back(mask, op, ch, br, bc) ){
-						aborted = true;
-
-						break;
-					}
-
-					--bc;
-
-					continue;
-				}
-
-				// 짝 없는 여는 괄호·문장 경계 → 짝 `<` 를 못 찾음 → abort.
-				if(ch == '(' || ch == '[' || ch == '{' || ch == '}' || ch == ';'){
-					aborted = true;
-
-					break;
-				}
-
-				if(ch == '>'){
-					// `<=>`·`->` 조각이면 그 토큰 전체를 건너뛴다.
-					if(bc >= 2 && mask[br][bc - 1] == '=' && mask[br][bc - 2] == '<'){
-						bc -= 3;
-
-						continue;
-					}
-
-					if(bc > 0 && mask[br][bc - 1] == '-'){
-						bc -= 2;
-
-						continue;
-					}
-
-					close_stack.push_back({ br, bc });
-					--bc;
-
-					continue;
-				}
-
-				if(ch == '<'){
-					// operator< 이름의 `<` 는 괄호 아님.
-					if( Word_before(mask, br, bc) == "operator" ){
-						--bc;
-
-						continue;
-					}
-
-					// `<<` 는 잘 형성된 인자 목록에 나체로 못 옴 → abort.
-					if(bc > 0 && mask[br][bc - 1] == '<'){
-						aborted = true;
-
-						break;
-					}
-
-					if(close_stack.empty()){
-						aborted = true;
-
-						break;
-					}
-
-					Close_pos const cl = close_stack.back();
-					close_stack.pop_back();
-					local.push_back({ br, bc, cl.r, cl.c });
-					--bc;
-
-					continue;
-				}
-
-				--bc;
-			}
-
-			if(!aborted && close_stack.empty()){
-				for(Angle_pair const &a : local){
-					out.push_back(a);
-				}
+				out.insert(out.end(), a.cbegin(), a.cend());
 			}
 		}
 	}
@@ -563,7 +351,7 @@ auto sak::Match_closer_anchored_angles(Lines const &mask)->std::vector<Angle_pai
 
 // §5.4 다중행 꺾쇠 레이아웃 — 여는 `<` 이 여는 행 마지막·닫는 `>` 이 닫는 행 첫·여닫는
 // 들여쓰기 동일·중간 코드 행 들여쓰기 ≥ 여는 행 +1.
-// `>>` 로 분해된 두 pair 는 각각 검사되지만 c_col 이 인접해 자연히 성립한다.
+// `>>` 로 분해된 둘째 `>` 의 pair 는 첫 `>` 뒤라 닫는 행 첫 토큰 검사가 첫 pair 에 맡긴다.
 void sak::Check_multiline_angle(
 	Lines const &lines, Lines const &mask, Angle_pair const &p, std::vector<Violation> &out
 ){
@@ -572,50 +360,42 @@ void sak::Check_multiline_angle(
 	}
 
 	int const o_ind = Indent_depth(lines[p.o_row]);
-	int const c_ind = Indent_depth(lines[p.c_row]);
 
-	if(o_ind != c_ind){
+	if( o_ind != Indent_depth(lines[p.c_row]) ){
 		Push_fix(
 			out, { p.c_row, 0, "5.4", "angle: open/close indent differ" },
 			Fix_kind::indent, 0, o_ind
 		);
 	}
 
-	std::string const &o_line = mask[p.o_row];
-	int const o_n = static_cast<int>(o_line.size());
+	std::string const &o_line = mask[p.o_row], &c_line = mask[p.c_row];
 
-	for(int cc = p.o_col + 1; cc < o_n; ++cc){
-		if( Is_code_char(o_line[cc]) ){
-			out.push_back({ p.o_row, cc, "5.4", "angle: opening '<' not last token" });
+	auto const  
+		open_tail = std::find_if(o_line.cbegin() + p.o_col + 1, o_line.cend(), Is_code_char),
+		close = c_line.cbegin() + p.c_col,
+		close_head = std::find_if(c_line.cbegin(), close, Is_code_char)
+	;
 
-			break;
-		}
-	}
-
-	std::string const &c_line = mask[p.c_row];
-
-	for(int cc = 0; cc < p.c_col; ++cc){
-		if( Is_code_char(c_line[cc]) ){
-			// `>>` 로 분해된 둘째 `>` 는 첫 `>` 뒤라 이 조건이 자연 걸림 —
-			// 그 자리는 첫 `>` pair 가 이미 잡아주므로 이 pair 는 skip.
-			if(cc + 1 == p.c_col && c_line[cc] == '>'){
-				break;
+	if(open_tail != o_line.cend()){
+		out.push_back(
+			{
+				p.o_row, static_cast<int>(open_tail - o_line.cbegin()), "5.4",
+				"angle: opening '<' not last token"
 			}
-
-			out.push_back({ p.c_row, cc, "5.4", "angle: closing '>' not first token" });
-
-			break;
-		}
+		);
 	}
 
-	int const rows = static_cast<int>(lines.size());
+	if( close_head != close && !(close_head + 1 == close && *close_head == '>') ){
+		out.push_back(
+			{
+				p.c_row, static_cast<int>(close_head - c_line.cbegin()), "5.4",
+				"angle: closing '>' not first token"
+			}
+		);
+	}
 
-	for(int r = p.o_row + 1; r < p.c_row && r < rows; ++r){
-		if( lines[r].empty() || !Has_code(mask[r]) ){
-			continue;
-		}
-
-		if( Indent_depth(lines[r]) < o_ind + 1 ){
+	for(int r = p.o_row + 1; r < p.c_row; ++r){
+		if( !lines[r].empty() && Has_code(mask[r]) && Indent_depth(lines[r]) < o_ind + 1 ){
 			Push_fix(
 				out, { r, 0, "5.4", "angle: middle line indent insufficient" },
 				Fix_kind::indent, 0, o_ind + 1
@@ -624,7 +404,8 @@ void sak::Check_multiline_angle(
 	}
 }
 
-// §5.7 특수괄호 닫힘 — 다중행 닫는 `>` 뒤에 개행 외 코드 토큰 없음.
+// §4.3 — 다중행 닫는 `>` 뒤에 피연산 토큰(단어)이 이어지면 `▽` 가 개행하므로 `>` 가 행 끝에
+// 남아야 한다(위반). 부착·종결 토큰(`(`·`::`·`;`·`>>` 의 짝 `>` 등)은 `▽` 자리가 아니라 침묵.
 void sak::Check_angle_close_last(
 	Lines const &mask, Angle_pair const &p, std::vector<Violation> &out
 ){
@@ -633,51 +414,37 @@ void sak::Check_angle_close_last(
 	}
 
 	std::string const &c_line = mask[p.c_row];
-	int const cn = static_cast<int>(c_line.size());
+	auto const it = std::find_if(c_line.cbegin() + p.c_col + 1, c_line.cend(), Is_code_char);
 
-	for(int cc = p.c_col + 1; cc < cn; ++cc){
-		if( Is_code_char(c_line[cc]) ){
-			// `>>` 로 분해된 첫 `>` 뒤 바로 다음 `>` 는 자기 짝의 c_col 이라 예외.
-			if(cc == p.c_col + 1 && c_line[cc] == '>'){
-				break;
+	if( it != c_line.cend() && is_word_char(*it) ){
+		out.push_back(
+			{
+				p.c_row, static_cast<int>(it - c_line.cbegin()), "4.3",
+				"'>' before an operand: it must end the line"
 			}
-
-			// §4.3 — 다중행 닫는 `>` 뒤에 피연산 토큰(단어)이 이어지면 `▽` 가 개행하므로 `>` 가
-			// 행 끝에 남아야 한다(위반). 부착·종결 토큰(`(`·`::`·`;` 등)은 `▽` 자리가 아니라 침묵.
-			if( is_word_char(c_line[cc]) ){
-				out.push_back(
-					{ p.c_row, cc, "4.3", "'>' before an operand: it must end the line" }
-				);
-			}
-
-			break;
-		}
+		);
 	}
 }
 
 // 다중행 꺾쇠의 닫는 `>` 뒤로 이어지는 `::식별자(::식별자)*` 타입 사슬의 끝(마지막 식별자
 // 바로 뒤) 열을 돌려준다. 사슬 꼴이 아니면 -1.
 auto sak::Angle_chain_end(std::string const &m, int const from)->int{
-	int const n = static_cast<int>(m.size());
 	int i = from;
 
-	if(i + 1 >= n || m[i] != ':' || m[i + 1] != ':'){
-		return -1;
-	}
+	while( m.compare(i, 2, "::") == 0 ){
+		auto const  
+			word = m.cbegin() + i + 2,
+			end = std::find_if_not(word, m.cend(), is_word_char)
+		;
 
-	while(i + 1 < n && m[i] == ':' && m[i + 1] == ':'){
-		i += 2;
-
-		if( i >= n || !is_word_char(m[i]) ){
+		if(end == word){
 			return -1;
 		}
 
-		while( i < n && is_word_char(m[i]) ){
-			++i;
-		}
+		i = static_cast<int>(end - m.cbegin());
 	}
 
-	return i;
+	return i == from ? -1 : i;
 }
 
 // P5 약식 꼬리 — 타입이 끝난 지점 뒤가 `<공백> 식별자 (;|,|=)` 꼴(선언자를 타입 닫는 행에
@@ -688,37 +455,29 @@ auto sak::Angle_chain_end(std::string const &m, int const from)->int{
 auto sak::Glued_declarator_tail(
 	std::string const &m, int const from, bool const decor_head
 )->bool{
-	int const n = static_cast<int>(m.size());
-	int i = from, ws = 0;
+	std::size_t const  
+		lead = m.find_first_not_of(" \t", from),
+		name = decor_head ? m.find_first_not_of("*&", lead) : lead
+	;
 
-	while( i < n && (m[i] == ' ' || m[i] == '\t') ){
-		++i;
-		++ws;
-	}
-
-	if(ws == 0){
+	if(
+		lead == static_cast<std::size_t>(from) || name == std::string::npos
+		|| !is_word_char(m[name])
+	){
 		return false;
 	}
 
-	if(decor_head){
-		while( i < n && (m[i] == '*' || m[i] == '&') ){
-			++i;
-		}
-	}
+	std::size_t const  
+		tail
+		= m.find_first_not_of(
+			" \t", std::find_if_not(m.cbegin() + name, m.cend(), is_word_char) - m.cbegin()
+		)
+	;
 
-	if( i >= n || !is_word_char(m[i]) ){
-		return false;
-	}
-
-	while( i < n && is_word_char(m[i]) ){
-		++i;
-	}
-
-	while( i < n && (m[i] == ' ' || m[i] == '\t') ){
-		++i;
-	}
-
-	return i < n && (m[i] == ';' || m[i] == ',' || m[i] == '=');
+	return
+		tail != std::string::npos
+		&& std::string_view(";,=").find(m[tail]) != std::string_view::npos
+	;
 }
 
 // §5.5 P5 — 다중행 타입의 변수 선언은 낫괄호를 전개해야 한다. 다중행 `<...>` 의 닫는 행이
@@ -731,9 +490,10 @@ void sak::Check_declarator_expansion(
 		return;
 	}
 
-	int const i = Angle_chain_end(mask[p.c_row], p.c_col + 1);
-
-	if( i >= 0 && Glued_declarator_tail(mask[p.c_row], i, false) ){
+	if(
+		int const i = Angle_chain_end(mask[p.c_row], p.c_col + 1);
+		i >= 0 && Glued_declarator_tail(mask[p.c_row], i, false)
+	){
 		out.push_back(
 			{ p.c_row, p.c_col, "5.5", "multi-line declaration must expand its corner bracket" }
 		);
@@ -746,18 +506,12 @@ void sak::Check_declarator_expansion_brace(
 	Lines const &mask, std::vector<Bk_pair> const &pairs, std::vector<Violation> &out
 ){
 	for(Bk_pair const &p : pairs){
-		bool const  
-			target
-			= p.o_row != p.c_row && Is_inline_type_close(mask, p)
+		if(
+			p.o_row != p.c_row && Is_inline_type_close(mask, p)
 			&& Glued_declarator_tail(mask[p.c_row], p.c_col + p.c_len, true)
-		;
-
-		if(target){
+		){
 			out.push_back(
-				{
-					p.c_row, p.c_col, "5.5",
-					"multi-line declaration must expand its corner bracket"
-				}
+				{ p.c_row, p.c_col, "5.5", "multi-line declaration must expand its corner bracket" }
 			);
 		}
 	}
@@ -767,63 +521,42 @@ void sak::Check_declarator_expansion_brace(
 void sak::Check_angle_boundary(
 	Lines const &mask, Angle_pair const &p, std::vector<Violation> &out
 ){
-	std::string const &o_line = mask[p.o_row];
+	std::string const &o_line = mask[p.o_row], &c_line = mask[p.c_row];
 
-	if(p.o_col > 0){
-		char const prev = o_line[p.o_col - 1];
-
-		if(prev == ' ' || prev == '\t'){
-			// 앞이 공백이면, 그 앞의 코드가 word 인지 확인
-			int q = p.o_col - 1;
-
-			while( q > 0 && (o_line[q] == ' ' || o_line[q] == '\t') ){
-				--q;
-			}
-
-			if( q >= 0 && is_word_char(o_line[q]) ){
-				Push_fix(
-					out, { p.o_row, p.o_col, "8.4", "angle: space between word and '<'" },
-					Fix_kind::gap_left, p.o_col, 0
-				);
-			}
-		}
+	if(
+		std::size_t const q = o_line.find_last_not_of(" \t", p.o_col - 1);
+		q != std::string::npos && q + 1 < static_cast<std::size_t>(p.o_col)
+		&& is_word_char(o_line[q])
+	){
+		Push_fix(
+			out, { p.o_row, p.o_col, "8.4", "angle: space between word and '<'" },
+			Fix_kind::gap_left, p.o_col, 0
+		);
 	}
 
-	std::string const &c_line = mask[p.c_row];
-	int const cn = static_cast<int>(c_line.size());
-	int q = p.c_col + 1;
+	std::size_t const q = c_line.find_first_not_of(" \t", p.c_col + 1);
 
-	while( q < cn && (c_line[q] == ' ' || c_line[q] == '\t') ){
-		++q;
-	}
-
-	if(q >= cn){
+	if(q == std::string::npos){
 		return;
 	}
 
-	char const nx = c_line[q];
-	bool const has_space = q > p.c_col + 1;
+	bool const has_space = q > static_cast<std::size_t>(p.c_col + 1);
 
-	if(nx == '(' || nx == '['){
-		if(has_space){
-			Push_fix(
-				out, { p.c_row, p.c_col + 1, "8.4", "angle: space between '>' and '(' or '['" },
-				Fix_kind::gap_right, p.c_col + 1, 0
-			);
-		}
+	if( (c_line[q] == '(' || c_line[q] == '[') && has_space ){
+		Push_fix(
+			out, { p.c_row, p.c_col + 1, "8.4", "angle: space between '>' and '(' or '['" },
+			Fix_kind::gap_right, p.c_col + 1, 0
+		);
 	}
-	else if( is_word_char(nx) ){
-		if(!has_space){
-			Push_fix(
-				out, { p.c_row, p.c_col + 1, "8.4", "angle: '>' and word need one space" },
-				Fix_kind::gap_right, p.c_col + 1, 1
-			);
-		}
+	else if( is_word_char(c_line[q]) && !has_space ){
+		Push_fix(
+			out, { p.c_row, p.c_col + 1, "8.4", "angle: '>' and word need one space" },
+			Fix_kind::gap_right, p.c_col + 1, 1
+		);
 	}
 }
 
-// §8.5 안쪽 공백 n — 단일행 꺾쇠는 자기 안 최대 중첩 단계 +1 (자기 자리 포함).
-// pairs 전체를 참조해 이 pair 안에 몇 겹의 단일행 꺾쇠가 있는지 센다.
+// §8.5 안쪽 공백 n — 단일행 꺾쇠는 자기 안에 든 단일행 꺾쇠의 최대 중첩 단계 +1.
 void sak::Check_angle_inner_space(
 	Lines const &mask, std::vector<Angle_pair> const &pairs,
 	Angle_pair const &p, std::vector<Violation> &out
@@ -832,67 +565,34 @@ void sak::Check_angle_inner_space(
 		return;
 	}
 
-	// 최대 중첩 단계: 이 pair 안에 포함된 단일행 pair 들의 최대 자체 중첩 +1.
-	// 재귀 없이 iterative — 자기가 포함하는 pair 들의 depth 를 recursion 으로 계산.
-	// (pairs 는 정렬되어 있고 크기 작음 — O(N^2) 로 충분.)
-	auto  
-		nest_depth
-		= [&pairs](Angle_pair const &a, auto &self)->int{
-			int max_inner = -1;
+	auto const  
+		depth_f
+		= [&pairs](Angle_pair const &a, auto const &self)->int{
+			return
+				std::accumulate(
+					pairs.cbegin(), pairs.cend(), 0,
+					[&a, &self](int const d, Angle_pair const &b)->int{
+						bool const  
+							inside
+							= b.o_row == b.c_row
+							&& std::tie(b.o_row, b.o_col) > std::tie(a.o_row, a.o_col)
+							&& std::tie(b.c_row, b.c_col) < std::tie(a.c_row, a.c_col)
+						;
 
-			for(Angle_pair const &b : pairs){
-				if(b.o_row != b.c_row){
-					continue;
-				}
-
-				if(&b == &a){
-					continue;
-				}
-
-				bool const  
-					inside
-					= ( b.o_row > a.o_row || (b.o_row == a.o_row && b.o_col > a.o_col) )
-					&& ( b.c_row < a.c_row || (b.c_row == a.c_row && b.c_col < a.c_col) )
-				;
-
-				if(!inside){
-					continue;
-				}
-
-				int const d = self(b, self);
-
-				if(d > max_inner){
-					max_inner = d;
-				}
-			}
-
-			return max_inner + 1;
+						return inside ? std::max( d, self(b, self) + 1 ) : d;
+					}
+				)
+			;
 		}
 	;
 
-	int const n = nest_depth(p, nest_depth);
+	int const n = depth_f(p, depth_f);
 	std::string const &m = mask[p.o_row];
-	int const line_n = static_cast<int>(m.size());
 
-	int left = 0;
-	int q = p.o_col + 1;
-
-	while( q < line_n && (m[q] == ' ' || m[q] == '\t') ){
-		++left;
-		++q;
-	}
-
-	if(q >= line_n){
-		return;
-	}
-
-	int right = 0;
-	int r = p.c_col - 1;
-
-	while( r > p.o_col && (m[r] == ' ' || m[r] == '\t') ){
-		++right;
-		--r;
-	}
+	int const  
+		left = static_cast<int>( m.find_first_not_of(" \t", p.o_col + 1) ) - (p.o_col + 1),
+		right = p.c_col - 1 - static_cast<int>( m.find_last_not_of(" \t", p.c_col - 1) )
+	;
 
 	if(left != n){
 		Push_fix(
