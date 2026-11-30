@@ -383,8 +383,19 @@ void sak::Check_break_competition(
 		= [&](int const owner, int const lo_row, int const hi_row){
 			Prio const own = eff_prio_f(toks[owner]);
 
-			for(int j = 0; j < n; ++j){
-				if(j == owner || toks[j].row < lo_row || toks[j].row > hi_row){
+			int const  
+				from
+				= static_cast<int>(
+					std::lower_bound(
+						toks.cbegin(), toks.cend(), lo_row,
+						[](Adj_tok const &t, int const row)->bool{ return t.row < row; }
+					)
+					- toks.cbegin()
+				)
+			;
+
+			for(int j = from; j < n && toks[j].row <= hi_row; ++j){
+				if(j == owner){
 					continue;
 				}
 
