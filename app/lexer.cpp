@@ -47,10 +47,30 @@ struct sak::Line_result{
 
 // '가 문자 리터럴 시작이 아니라 숫자 구분자(1'000, 0xa'b)인지 어림한다.
 auto sak::is_digit_sep(std::string const &line, int const i)->bool{
+	if(
+		i == 0 || i + 1 >= static_cast<int>(line.size())
+		|| !std::isxdigit( static_cast<unsigned char>(line[i - 1]) )
+		|| !std::isxdigit( static_cast<unsigned char>(line[i + 1]) )
+	){
+		return false;
+	}
+
+	auto const  
+		head
+		= std::find_if_not(
+			line.crend() - i, line.crend(),
+			[](char const c)->bool{
+				return
+					std::isalnum( static_cast<unsigned char>(c) )
+					|| c == '_' || c == '.' || c == '\''
+				;
+			}
+		).base()
+	;
+
 	return
-		i > 0 && i + 1 < static_cast<int>(line.size())
-		&& std::isxdigit( static_cast<unsigned char>(line[i - 1]) )
-		&& std::isxdigit( static_cast<unsigned char>(line[i + 1]) )
+		std::isdigit( static_cast<unsigned char>(head[0]) )
+		|| (  head[0] == '.' && std::isdigit( static_cast<unsigned char>(head[1]) )  )
 	;
 }
 

@@ -559,12 +559,20 @@ auto sak::Is_ctor_init_colon(Lines const &mask, int const r, int const c)->bool{
 					return{ lr, lc + 1 };
 				}
 
+				if(paren < 0 || square < 0){
+					return{ -1, -1 };
+				}
+
 				--lc;
 			}
 
 			return{ 0, 0 };
 		}()
 	;
+
+	if(start_row < 0){
+		return false;
+	}
 
 	int questions = 0;
 
