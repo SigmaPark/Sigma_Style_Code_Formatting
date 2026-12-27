@@ -60,6 +60,7 @@ namespace sak{
 	// check_util.cpp — 마스크 탐색·단어 추출·행 성질 판정 등 공용 프리미티브.
 	auto Display_width(std::string const &line)->std::size_t;
 	auto is_word_char(char const c)->bool;
+	auto is_basic_type(std::string const &w)->bool;
 	auto Is_blank_row(std::string const &line)->bool;
 	auto Is_code_char(char const ch)->bool;
 	auto Has_code(std::string const &mask_row)->bool;

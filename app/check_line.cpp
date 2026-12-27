@@ -19,7 +19,6 @@ namespace sak{
 		Lines const &mask, int const max_row, std::string const &word, int &row, int &col
 	)->bool;
 
-	static auto is_basic_type(std::string const &w)->bool;
 	static auto Token_text(std::string const &mask, Tok_8_3 const &t)->std::string;
 	static auto is_number_start(std::string const &mask, int const i)->bool;
 	static auto Number_end(std::string const &mask, int const i)->int;

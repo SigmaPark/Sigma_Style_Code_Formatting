@@ -66,6 +66,7 @@ auto wt::Tests(wchar_t const * const module_title) noexcept->bool{
 #include "cases/Test_Label_Rhythm.hpp"
 #include "cases/Test_Silent_Cases.hpp"
 #include "cases/Test_Indent.hpp"
+#include "cases/Test_Keyword_Position.hpp"
 
 static auto Test()->void{
 	sakt::Test_Control_Brace::test();
@@ -87,6 +88,7 @@ static auto Test()->void{
 	sakt::Test_Label_Rhythm::test();
 	sakt::Test_Silent_Cases::test();
 	sakt::Test_Indent::test();
+	sakt::Test_Keyword_Position::test();
 }
 
 auto main(int const, char const * const *)->int{

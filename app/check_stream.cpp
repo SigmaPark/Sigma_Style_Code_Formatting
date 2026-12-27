@@ -37,6 +37,8 @@ namespace sak{
 	)->std::vector<char>;
 
 	static auto Brace_opens_statement_scope(Lines const &mask, Bk_pair const &p)->bool;
+	static auto is_declaration_modifier(std::string const &w)->bool;
+	static auto is_typeless_declarator(std::vector<Adj_tok> const &toks, int const first)->bool;
 }
 //--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$//--//--//--//--//-$
 
@@ -757,12 +759,7 @@ void sak::Check_unary_pair(std::vector<Adj_tok> const &toks, std::vector<Violati
 	}
 }
 
-// §3 키워드 위치 — `const`·`volatile`·`constexpr` 은 언제나 수식할 대상의 **뒤**에 온다.
-// 그러므로 이 키워드들의 왼쪽에는 반드시 수식받는 대상(타입 이름·`*`·닫는 괄호)이 있어야 한다.
-// 왼쪽이 문장 경계이거나 `static`·`inline` 같은 앞쪽 한정자면, 그 키워드는 앞에 놓인 것이다.
-void sak::Check_qualifier_prefix(
-	std::vector<Adj_tok> const &toks, std::vector<Violation> &out
-){
+auto sak::is_declaration_modifier(std::string const &w)->bool{
 	static char const * const  
 		Modifiers[]
 		= {
@@ -771,6 +768,57 @@ void sak::Check_qualifier_prefix(
 		}
 	;
 
+	return std::find( std::begin(Modifiers), std::end(Modifiers), w ) != std::end(Modifiers);
+}
+
+auto sak::is_typeless_declarator(std::vector<Adj_tok> const &toks, int const first)->bool{
+	int const n = static_cast<int>(toks.size());
+
+	for(int i = first; i < n; ++i){
+		if(toks[i].text == "operator"){
+			return true;
+		}
+
+		if(toks[i].text == "~"){
+			++i;
+		}
+
+		if(
+			i >= n || toks[i].cls != Adj_cls::word || is_basic_type(toks[i].text)
+			|| is_declaration_modifier(toks[i].text) || toks[i].text == "decltype"
+		){
+			return false;
+		}
+
+		++i;
+
+		if(i < n && toks[i].cls == Adj_cls::angle_open){
+			for(int depth = 0; i < n; ++i){
+				if(toks[i].cls == Adj_cls::angle_open){
+					++depth;
+				}
+				else if(toks[i].cls == Adj_cls::angle_close && --depth == 0){
+					++i;
+
+					break;
+				}
+			}
+		}
+
+		if(i >= n || toks[i].text != "::"){
+			return i < n && toks[i].text == "(";
+		}
+	}
+
+	return false;
+}
+
+// §3 키워드 위치 — `const`·`volatile`·`constexpr` 은 언제나 수식할 대상의 **뒤**에 온다.
+// 그러므로 이 키워드들의 왼쪽에는 반드시 수식받는 대상(타입 이름·`*`·닫는 괄호)이 있어야 한다.
+// 왼쪽이 문장 경계이거나 `static`·`inline` 같은 앞쪽 한정자면, 그 키워드는 앞에 놓인 것이다.
+void sak::Check_qualifier_prefix(
+	std::vector<Adj_tok> const &toks, std::vector<Violation> &out
+){
 	for( int i = 0, n = static_cast<int>(toks.size()); i < n; ++i ){
 		Adj_tok const &t = toks[i];
 
@@ -785,14 +833,12 @@ void sak::Check_qualifier_prefix(
 			prefixed
 			= i == 0 || toks[i - 1].cls == Adj_cls::semi || toks[i - 1].cls == Adj_cls::comma
 			|| (toks[i - 1].cls == Adj_cls::open_b && toks[i - 1].text != "[")
-			|| (
-				toks[i - 1].cls == Adj_cls::word
-				&& std::find( std::begin(Modifiers), std::end(Modifiers), toks[i - 1].text )
-				!= std::end(Modifiers)
-			)
+			|| ( toks[i - 1].cls == Adj_cls::word && is_declaration_modifier(toks[i - 1].text) )
 		;
 
-		if(prefixed){
+		bool const typeless = t.text == "constexpr" && is_typeless_declarator(toks, i + 1);
+
+		if(prefixed && !typeless){
 			out.push_back(
 				{
 					t.row, t.col, "3",
